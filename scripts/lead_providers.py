@@ -362,20 +362,24 @@ class Apollo(Provider):
     TITLES = ["CTO", "Chief Technology Officer", "VP Engineering", "VP of Engineering",
               "Head of Engineering", "Director of Engineering", "Founder", "Co-Founder",
               "CEO", "Chief Product Officer", "Head of Platform", "VP Technology"]
+    HIRING_TITLES = ["Head of People", "VP People", "Chief People Officer", "Head of HR", "HR Director",
+                     "HR Manager", "Head of Talent", "Head of Recruiting", "Talent Acquisition Manager",
+                     "Talent Acquisition Lead", "Engineering Manager"]
+    HIRING_SENIORITIES = ["c_suite", "vp", "head", "director", "manager"]
 
     def __init__(self, api_key, quota, session=None):
         super().__init__(quota, session)
         self.headers = {"x-api-key": api_key, "Content-Type": "application/json",
                         "Cache-Control": "no-cache"}
 
-    def people_search(self, domain):
+    def people_search(self, domain, titles=None, seniorities=None):
         """Names and titles only. 0 credits; emails come back masked."""
         if not self.available(0):
             return []
         data = self._post(f"{self.BASE}/mixed_people/search", headers=self.headers, json={
             "q_organization_domains_list": [domain],
-            "person_titles": self.TITLES,
-            "person_seniorities": ["founder", "c_suite", "vp", "head", "director"],
+            "person_titles": titles or self.TITLES,
+            "person_seniorities": seniorities or ["founder", "c_suite", "vp", "head", "director"],
             "per_page": 10,
         })
         people = []

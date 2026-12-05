@@ -17,6 +17,11 @@ A company gets a first email only when one of its postings fits someone on the r
 data/talent.json (outreach_match.py); the email names that person's role, years and the skills the
 posting shares with them.
 
+The decision maker gets the first email. OUTREACH_SECOND_CONTACT_DAYS later one more person there may get
+one: whoever runs hiring (an HR, people or talent leader, or an engineering manager). Nobody else at the
+company is emailed during the cooldown, and a reply or unsubscribe from anyone there, reported with `stop`,
+cancels every pending email to the company. The evening summary lists the next run's second contacts too.
+
 Modes (OUTREACH_MODE): off sends nothing and spends no credits; review writes .eml drafts to
 scripts/output/drafts/YYYY-MM-DD/ and spends credits on top-ups; send delivers through ready inboxes.
 """
@@ -41,10 +46,10 @@ import outreach_mail as mail
 import outreach_store as store
 from enrich_leads import (
     CONFIDENCE, ENV_FILE, GENERIC_LOCAL_PARTS, JOBS_FILE, LEADS_JSON, OUTPUT_DIR, build_providers, load_dotenv,
-    norm_name, resolve_email, resolve_phone, seniority, strip_html, verify_email,
+    contact_role, norm_name, resolve_email, resolve_phone, seniority, strip_html, verify_email,
 )
 from lead_providers import QuotaTracker
-from outreach_compose import BUCKET_ORDER, compose, full_text, lint_copy, lint_message
+from outreach_compose import BUCKET_ORDER, compose, full_html, full_text, job_lines, lint_copy, lint_message
 from outreach_match import TALENT_FILE, best_fit, describe, job_fit, load_roster
 
 DRAFTS_DIR = os.path.join(OUTPUT_DIR, "drafts")
@@ -76,6 +81,7 @@ class Settings:
     gap: tuple = (60, 180)
     followup_days: int = 7
     cooldown_days: int = 90
+    second_contact_days: int = 3
     bounce_pause_pct: float = 3.0
     bounce_min_sent: int = 20
     allow_personal: bool = True
@@ -83,9 +89,9 @@ class Settings:
     send_tz: str = "America/New_York"
     local_tz: str = "Asia/Karachi"
     sender_name: str = ""
+    sender_title: str = ""
+    sender_website: str = ""
     agency_name: str = "drawnonward"
-    sender_address_line: str = ""
-    unsubscribe_address: str = ""
     own_domains: set = field(default_factory=set)
     roster: list = field(default_factory=list)
 
@@ -117,6 +123,7 @@ def load_settings(env):
         gap=(float(low), float(high or low)),
         followup_days=num("OUTREACH_FOLLOWUP_DAYS", 7),
         cooldown_days=num("OUTREACH_COMPANY_COOLDOWN_DAYS", 90),
+        second_contact_days=num("OUTREACH_SECOND_CONTACT_DAYS", 3),
         bounce_pause_pct=num("OUTREACH_BOUNCE_PAUSE_PCT", 3.0, float),
         bounce_min_sent=num("OUTREACH_BOUNCE_MIN_SENT", 20),
         allow_personal=(env.get("OUTREACH_ALLOW_PERSONAL") or "1").strip() not in ("0", "false", "no"),
@@ -124,9 +131,9 @@ def load_settings(env):
         send_tz=(env.get("OUTREACH_DEFAULT_TZ") or "America/New_York").strip(),
         local_tz=(env.get("DAILY_TZ") or "Asia/Karachi").strip(),
         sender_name=(env.get("SENDER_NAME") or "").strip(),
+        sender_title=(env.get("SENDER_TITLE") or "").strip(),
+        sender_website=(env.get("SENDER_WEBSITE") or "").strip(),
         agency_name=(env.get("AGENCY_NAME") or "drawnonward").strip(),
-        sender_address_line=(env.get("SENDER_ADDRESS_LINE") or "").strip(),
-        unsubscribe_address=(env.get("UNSUBSCRIBE_ADDRESS") or "").strip(),
         own_domains={d for d in own if d},
         roster=load_roster(),
     )
@@ -159,7 +166,8 @@ def email_kind(email, domain):
 # ============================================================
 
 def queue_order(lead):
-    return (-(lead.get("company_score") or 0), -(lead.get("seniority") or -1),
+    return (-(lead.get("company_score") or 0), 0 if contact_role(lead.get("title")) == "buyer" else 1,
+            -(lead.get("seniority") or -1),
             0 if ENGINEERING_BUYER_RE.search(lead.get("title") or "") else 1, -(lead.get("email_confidence") or 0),
             (lead.get("name") or "").lower())
 
@@ -175,12 +183,41 @@ def person_blocker(lead, history, suppressed, latest, settings):
             or (lead.get("linkedin_key") and lead["linkedin_key"] in history.linkedin_keys)
             or (domain and (lead["name_key"], domain) in history.name_domains)):
         return "already_contacted"
-    if lead["company_key"] in history.recent_companies or (domain and domain in history.recent_domains):
-        return "company_cooldown"
+    if is_second_contact(lead, history):
+        reason = second_contact_blocker(lead, history, settings)
+        if reason:
+            return reason
+    elif lead["company_key"] in history.buyer_pending and contact_role(lead.get("title")) == "hiring":
+        # the decision maker goes first; whoever runs hiring waits until the top-up has tried them
+        return "waiting_for_buyer"
     if latest and lead.get("job_last_seen") != latest:
         return "job_closed"
     # no_roster_match, years_gap or location_blocker; checked before the top-up spends a credit
     return best_fit(lead.get("jobs_snapshot") or [], settings.roster)[1]
+
+
+def is_second_contact(lead, history):
+    """True when someone at this lead's company already got a first email inside the cooldown."""
+    domain = lead.get("domain")
+    return lead["company_key"] in history.recent_companies or bool(domain and domain in history.recent_domains)
+
+
+def second_contact_blocker(lead, history, settings):
+    """None when this person may be the second contact at a company already emailed: someone who runs hiring,
+    OUTREACH_SECOND_CONTACT_DAYS after the only first email there, while nobody there replied or opted out."""
+    keys = {lead["company_key"], lead.get("domain")} - {None, ""}
+    firsts = {}
+    for key in keys:
+        firsts.update(history.company_firsts.get(key) or {})
+    if not settings.second_contact_days or len(firsts) != 1 or contact_role(lead.get("title")) != "hiring":
+        return "company_cooldown"
+    if keys & history.stopped_companies:
+        return "company_replied"
+    first_day = next(iter(firsts.values()))
+    if (not history.today or not first_day
+            or (date.fromisoformat(history.today) - date.fromisoformat(first_day)).days < settings.second_contact_days):
+        return "second_contact_wait"
+    return None
 
 
 def skip_reason(lead, history, suppressed, latest, settings):
@@ -232,7 +269,8 @@ def jobs_snapshot(company_jobs, limit=3, roster=None):
                 "score": int(j.get("lead_intent_score") or 0),
                 "buckets": [b for b in BUCKET_ORDER if (j.get("lead_intent_matches") or {}).get(b)],
                 "terms": {b: t for b, t in (j.get("lead_intent_terms") or {}).items() if b in BUCKET_ORDER},
-                "excerpt": strip_html(j.get("description") or "")[:EXCERPT_CHARS]} for j in company_jobs]
+                "excerpt": strip_html(j.get("description") or "")[:EXCERPT_CHARS],
+                "lines": job_lines(j.get("description") or "", roster)} for j in company_jobs]
     entries.sort(key=lambda e: (0 if roster and job_fit(e, roster)[0] else 1, -e["score"]))
     return entries[:limit]
 
@@ -272,14 +310,25 @@ def lead_fields(company, person, snapshot, job_seen):
     }
 
 
-def queue_rows(conn, settings, now):
-    """Every lead with its queue status, the eligible list, and the skip counts."""
+def queue_rows(conn, settings, now, today=None):
+    """Every lead with its queue status, the eligible list, and the skip counts. today is the local day the
+    second-contact wait is counted to: now's own day unless given."""
     leads = store.all_leads(conn)
     history = store.contact_history(conn, cooldown_since(now, settings))
+    history.today = today or now.astimezone(ZoneInfo(settings.local_tz)).date().isoformat()
     suppressed = store.suppressed_values(conn)
     latest = store.latest_scrape(conn)
+    history.buyer_pending = {l["company_key"] for l in leads if contact_role(l.get("title")) == "buyer"
+                             and not l.get("resolve_attempted_at")
+                             and (l.get("email_confidence") or 0) < settings.min_confidence
+                             and person_blocker(l, history, suppressed, latest, settings) is None}
     eligible, skipped = filter_eligible(leads, history, suppressed, latest, settings)
     return leads, history, suppressed, latest, eligible, skipped
+
+
+def second_contacts(eligible, history):
+    return [{"company": l.get("company"), "name": l["name"], "title": l.get("title"), "email": l["email"]}
+            for l in eligible if is_second_contact(l, history)]
 
 
 def next_up(eligible, limit=10):
@@ -346,10 +395,13 @@ def ingest_command(conn, leads, jobs, metadata, today, settings, now=None, queue
         write_queue_csv(queue_csv, conn, all_rows, eligible, history, suppressed, latest, settings)
     if backup_dir:
         backup_db(conn, today, backup_dir)
+    # ingest is the last step before the summary, after the top-up, so this list is complete for the next run
+    tomorrow = (date.fromisoformat(today) + timedelta(days=1)).isoformat()
+    _, later, _, _, upcoming, _ = queue_rows(conn, settings, now, today=tomorrow)
     return {"new": counts["new"], "updated": counts["updated"], "queue": len(all_rows),
             "queue_companies": len({l["company_key"] for l in all_rows}), "sendable": len(eligible),
             "unresolved": unresolved, "skipped_reasons": dict(skipped), "next_up": next_up(eligible),
-            "scrape_date": scrape_date}
+            "second_contacts_next": second_contacts(upcoming, later), "scrape_date": scrape_date}
 
 
 # ============================================================
@@ -357,7 +409,8 @@ def ingest_command(conn, leads, jobs, metadata, today, settings, now=None, queue
 # ============================================================
 
 def topup_candidates(leads, history, suppressed, latest, settings):
-    """Most senior not-yet-tried person per company that has nobody sendable, best companies first."""
+    """Most senior not-yet-tried person per company that has nobody sendable, best companies first. A second
+    contact is tried during its wait, so the address is ready on the day."""
     by_company = defaultdict(list)
     for lead in leads:
         by_company[lead["company_key"]].append(lead)
@@ -366,7 +419,9 @@ def topup_candidates(leads, history, suppressed, latest, settings):
         reasons = [(skip_reason(l, history, suppressed, latest, settings), l) for l in people]
         if any(r is None for r, _ in reasons):
             continue
-        open_ = [l for r, l in reasons if r == "unresolved" and not l.get("resolve_attempted_at")]
+        open_ = [l for r, l in reasons if not l.get("resolve_attempted_at") and (
+            r == "unresolved" or (r == "second_contact_wait"
+                                  and (l.get("email_confidence") or 0) < settings.min_confidence))]
         if open_:
             picks.append(min(open_, key=queue_order))
     return sorted(picks, key=queue_order)
@@ -527,15 +582,12 @@ class Delivery:
     def _deliver(self, lead, kind, content, parent, offered=None):
         to_email = parent["to_email"] if parent else lead["email"]  # a follow-up never changes address
         text = full_text(content["body"], self.settings, self.inbox)
+        markup = full_html(content["body"], self.settings, self.inbox)
         message_id = mail.new_message_id(self.inbox["address"])
-        msg = mail.build_message(self.inbox, lead["name"], to_email, content["subject"], text, message_id,
-                                 self.settings.unsubscribe_address or self.inbox["address"],
+        msg = mail.build_message(self.inbox, lead["name"], to_email, content["subject"], text, markup, message_id,
                                  in_reply_to=parent["message_id"] if parent else None)
         errors = [t for level, t in lint_copy(content["subject"], content["body"], kind) if level == "error"]
         errors += lint_message(msg, kind)
-        if not self.review and not self.settings.sender_address_line:
-            # US law (CAN-SPAM) wants a postal address in every commercial email
-            errors.append("SENDER_ADDRESS_LINE is empty, so the signature has no postal address")
         if errors:
             self.stats["errors"].append(f"{lead['name']} ({kind}) not sent: {'; '.join(errors)}")
             return self._skip("lint_failed")
@@ -572,8 +624,9 @@ class Delivery:
         except sqlite3.IntegrityError:
             return self._skip("duplicate_blocked")
         try:
-            if self.server is None:
-                self.server = self.connect_smtp(self.inbox, self.env)
+            # fresh session per email: Zoho drops the idle one during the 1-3 minute gap
+            self.close()
+            self.server = self.connect_smtp(self.inbox, self.env)
             self.server.send_message(msg)
         except Exception as exc:
             store.update_message(self.conn, pk, status="failed", error=f"{exc.__class__.__name__}: {exc}"[:500])
@@ -629,6 +682,8 @@ def run_command(conn, settings, today, env, now=None, sleep=time.sleep, connect_
     queue = list(eligible)
     drafted_leads, drafted_threads = store.drafted_today(conn, today) if settings.mode == "review" else (set(), set())
     queue = [l for l in queue if l["id"] not in drafted_leads]
+    # a second contact is due on its day; a company not emailed yet can wait for the next run
+    queue.sort(key=lambda l: 0 if is_second_contact(l, history) else 1)
     weekend = now.astimezone(ZoneInfo(settings.send_tz)).weekday() >= 5
 
     for inbox in inboxes:
@@ -733,6 +788,10 @@ def stop_command(conn, values, reason, note, today):
         matches = store.find_leads_by_address(conn, key)
         lead = store.get_lead(conn, first["lead_id"]) if first else (matches[0] if matches else None)
         threads = store.cancel_followups(conn, key=key)
+        colleagues = []
+        if lead and reason in store.COMPANY_STOP_REASONS:
+            # the event added below also holds back the company's second contact
+            colleagues = store.cancel_followups(conn, company_key=lead["company_key"])
         store.suppress(conn, key, reason, note)
         for other in {c.get("email_key") for c in (lead or {}).get("candidate_emails") or []} | {
                 (lead or {}).get("email_key")}:
@@ -741,13 +800,15 @@ def stop_command(conn, values, reason, note, today):
         store.add_event(conn, reason, key, today, lead_id=lead["id"] if lead else None,
                         message_pk=first["id"] if first else None, note=note)
         who = f" ({lead['name']}, {lead.get('company')})" if lead else ""
+        also = (f"; {len(colleagues)} follow-up(s) to others at {lead.get('company')} cancelled and nobody "
+                "else there is emailed" if colleagues else "")
         if threads:
             lines.append(f"stopped {value}{who}: follow-up due {threads[0]['followup_due']} cancelled; "
-                         "never emailed again")
+                         f"never emailed again{also}")
         elif first:
-            lines.append(f"stopped {value}{who}: no follow-up was pending; never emailed again")
+            lines.append(f"stopped {value}{who}: no follow-up was pending; never emailed again{also}")
         else:
-            lines.append(f"stopped {value}{who}: not emailed yet, and now it never will be")
+            lines.append(f"stopped {value}{who}: not emailed yet, and now it never will be{also}")
     return lines
 
 
@@ -803,9 +864,14 @@ def status_command(conn, settings, today, show_stopped=False, now=None):
     unresolved = len(topup_candidates(leads, history, suppressed, latest, settings))
     companies = len({l["company_key"] for l in leads})
     out += ["", f"Queue: {len(leads)} people at {companies} compan{'y' if companies == 1 else 'ies'}; "
-                f"{len(eligible)} ready to email (one per company); {unresolved} waiting for verification credits."]
+                f"{len(eligible)} ready to email; {unresolved} waiting for verification credits."]
     if skipped:
         out.append("Not emailable now: " + ", ".join(f"{k} {v}" for k, v in skipped.most_common()))
+    second = second_contacts(eligible, history)
+    if second:
+        out += ["", f"Second contacts ready to email: {len(second)} (hold one back with `stop EMAIL --reason other`)",
+                text_table(["Name", "Title", "Company", "Email"],
+                           [[s["name"], s["title"], s["company"], s["email"]] for s in second])]
     week = (date.fromisoformat(today) + timedelta(days=7)).isoformat()
     due = store.followups_upcoming(conn, week)
     out += ["", f"Follow-ups due in the next 7 days: {len(due)}"]

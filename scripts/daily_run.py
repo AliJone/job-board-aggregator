@@ -559,7 +559,8 @@ def build_summary(jobs, leads, metadata, quota, *, min_score, ready_threshold, c
 
     if ingest:
         ready = {"threshold": ready_threshold, "count": ingest.get("sendable") or 0,
-                 "people": (ingest.get("next_up") or [])[:READY_ROWS], "source": "outreach queue"}
+                 "people": (ingest.get("next_up") or [])[:READY_ROWS], "source": "outreach queue",
+                 "second_contacts": ingest.get("second_contacts_next") or []}
     else:
         ready = ready_from_leads(leads, ready_threshold)
 
@@ -644,6 +645,13 @@ def summary_blocks(summary, record):
                       "or bounced, stop them first: .venv/bin/python scripts/outreach.py stop EMAIL --reason replied"))
             add(("table", ["Name", "Company", "Email", "First email", "Due"],
                  [[f.get("name"), f.get("company"), f.get("email"), f.get("first_sent"), f.get("due")] for f in due]))
+        second = (summary.get("ready_to_email") or {}).get("second_contacts") or []
+        if second:
+            add(("p", f"Second contacts at the next run: {len(second)}. Each is the HR, talent or engineering "
+                      "manager at a company whose decision maker was emailed a few days ago. To hold one back: "
+                      ".venv/bin/python scripts/outreach.py stop EMAIL --reason other"))
+            add(("table", ["Name", "Title", "Company", "Email"],
+                 [[s.get("name"), s.get("title"), s.get("company"), s.get("email")] for s in second]))
         if outreach.get("weekend"):
             add(("p", "Nothing was sent today: it is the weekend where the recipients are."))
         if outreach.get("inboxes"):

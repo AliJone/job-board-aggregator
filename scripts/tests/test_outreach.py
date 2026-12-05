@@ -16,8 +16,8 @@ import outreach_mail as mail
 import outreach_match as match
 import outreach_store as store
 from outreach import Settings
-from outreach_compose import (compose, display_company, full_text, join_words, lint_copy, lint_message, offer_line,
-                              pain_bucket)
+from outreach_compose import (compose, display_company, full_html, full_text, job_lines, join_words, lint_copy,
+                              lint_message, offer_line, pain_bucket, requirement_quotes)
 
 INBOX = "ali@drawnonward.org"
 # made-up people; the real roster stays in the gitignored data/talent.json
@@ -54,6 +54,14 @@ def saturday_now():
     return now
 
 
+def weekday_after(now, days):
+    """The first weekday (New York) at least days after now."""
+    later = now + timedelta(days=days)
+    while later.astimezone(ZoneInfo("America/New_York")).weekday() >= 5:
+        later += timedelta(days=1)
+    return later
+
+
 def person(name, title="CTO", email=None, conf=95, linkedin="", personal=None):
     return {"name": name, "title": title, "email": email, "email_confidence": conf if email else 0,
             "email_status": "verified by zerobounce" if conf >= 95 else "guessed", "linkedin": linkedin,
@@ -72,11 +80,11 @@ def job(key, score=10, title="Staff Engineer"):
 
 
 class FakeSMTP:
-    def __init__(self, fail=False):
-        self.sent, self.fail = [], fail
+    def __init__(self, fail=False, one_shot=False):
+        self.sent, self.fail, self.one_shot = [], fail, one_shot
 
     def send_message(self, msg):
-        if self.fail:
+        if self.fail or (self.one_shot and self.sent):
             raise smtplib.SMTPServerDisconnected("connection closed")
         self.sent.append(msg)
 
@@ -122,8 +130,7 @@ class OutreachCase(unittest.TestCase):
         self.tmp = stack.enter_context(tempfile.TemporaryDirectory())
         self.conn = stack.enter_context(store.connect(os.path.join(self.tmp, "outreach.db")))
         self.settings = Settings(mode="send", gap=(0, 0), sender_name="Ali Jone", topup_days=1,
-                                 sender_address_line="Karachi, Pakistan", own_domains={"drawnonward.org"},
-                                 roster=ROSTER)
+                                 own_domains={"drawnonward.org"}, roster=ROSTER)
         self.now = weekday_now()
         self.today = self.now.date().isoformat()
         self.sleeps = []
@@ -252,6 +259,20 @@ class DeduplicationTests(OutreachCase):
         later = self.send(now=weekday_now(3))
         self.assertEqual(later["sent_first"], 0)
         self.assertEqual(later["skipped_reasons"].get("company_cooldown"), 1)
+
+    def test_only_one_second_contact_and_never_a_second_buyer(self):
+        self.add_inbox()
+        self.ingest([company("acme", [person("Jane Doe", email="jane@acme.com"),
+                                      person("Bo Kim", title="VP Engineering", email="bo@acme.com"),
+                                      person("Eve Lin", title="Engineering Manager", email="eve@acme.com"),
+                                      person("Hal Reed", title="Head of People", email="hal@acme.com")])])
+        self.send()
+        later = weekday_after(self.now, 3)
+        self.assertEqual(self.send(now=later)["sent_first"], 1)
+        self.assertEqual(self.sent_to(), ['Jane Doe <jane@acme.com>', 'Hal Reed <hal@acme.com>'])
+        stats = self.send(now=weekday_after(later, 1))
+        self.assertEqual(stats["sent_first"], 0)
+        self.assertEqual(stats["skipped_reasons"].get("company_cooldown"), 2)
 
     def test_database_refuses_duplicates(self):
         inbox_id = self.add_inbox()
@@ -400,15 +421,76 @@ class StopTests(OutreachCase):
         self.assertEqual(stats["paused_inboxes"][0]["address"], INBOX)
 
 
-class AddressLineTests(OutreachCase):
-    def test_no_real_send_without_a_postal_address(self):
+class SecondContactTests(OutreachCase):
+    def setUp(self):
+        super().setUp()
         self.add_inbox()
-        self.ingest([company("acme", [person("Jane Doe", email="jane@acme.com")])])
-        self.settings.sender_address_line = ""
+        self.ingest([company("acme", [person("Jane Doe", email="jane@acme.com"),
+                                      person("Hal Reed", title="Head of People", email="hal@acme.com")])])
+
+    def test_hiring_contact_follows_the_decision_maker_after_three_days(self):
+        self.send()
+        self.assertEqual(self.sent_to(), ['Jane Doe <jane@acme.com>'])
+        stats = self.send(now=self.now + timedelta(days=2))
+        self.assertEqual(stats["skipped_reasons"].get("second_contact_wait"), 1)
+        stats = self.send(now=weekday_after(self.now, 3))
+        self.assertEqual(stats["sent_first"], 1)
+        self.assertEqual(self.sent_to()[-1], 'Hal Reed <hal@acme.com>')
+
+    def test_off_when_the_wait_is_zero(self):
+        self.settings.second_contact_days = 0
+        self.send()
+        stats = self.send(now=weekday_after(self.now, 3))
+        self.assertEqual(stats["sent_first"], 0)
+        self.assertEqual(stats["skipped_reasons"].get("company_cooldown"), 1)
+
+    def test_a_reply_holds_back_the_second_contact(self):
+        self.send()
+        outreach.stop_command(self.conn, ["jane@acme.com"], "replied", None, self.today)
+        stats = self.send(now=weekday_after(self.now, 3))
+        self.assertEqual(stats["sent_first"], 0)
+        self.assertEqual(stats["skipped_reasons"].get("company_replied"), 1)
+
+    def test_a_bounce_does_not_hold_back_the_second_contact(self):
+        self.send()
+        outreach.stop_command(self.conn, ["jane@acme.com"], "bounced", None, self.today)
+        self.assertEqual(self.send(now=weekday_after(self.now, 3))["sent_first"], 1)
+
+    def test_second_contacts_reply_cancels_the_decision_makers_followup(self):
+        self.send()
+        self.send(now=weekday_after(self.now, 3))
+        lines = outreach.stop_command(self.conn, ["hal@acme.com"], "replied", None, self.today)
+        self.assertIn("1 follow-up(s) to others at Acme cancelled", lines[0])
+        self.assertEqual(self.send(now=weekday_after(self.now, 8))["sent_followup"], 0)
+
+    def test_hiring_contact_waits_until_the_decision_maker_was_tried(self):
+        self.ingest([company("beta", [person("Cy Dean"), person("Hana Oh", title="HR Manager", email="hana@beta.com")])])
         stats = self.send()
-        self.assertEqual((stats["sent_first"], self.smtp.sent), (0, []))
-        self.assertIn("postal address", " ".join(stats["errors"]))
-        self.assertEqual(self.send(mode="review")["drafts_written"], 1)
+        self.assertEqual(self.sent_to(), ['Jane Doe <jane@acme.com>'])
+        self.assertEqual(stats["skipped_reasons"].get("waiting_for_buyer"), 1)
+        self.conn.execute("UPDATE leads SET resolve_attempted_at = ? WHERE name = 'Cy Dean'", (store.utc_now(),))
+        self.send(now=weekday_after(self.now, 1))
+        self.assertIn('Hana Oh <hana@beta.com>', self.sent_to())
+
+    def test_topup_verifies_the_second_contact_during_the_wait(self):
+        self.ingest([company("beta", [person("Cy Dean", email="cy@beta.com"), person("Hana Oh", title="HR Manager")])])
+        self.send()
+        leads, history, suppressed, latest, _, _ = outreach.queue_rows(self.conn, self.settings, self.now)
+        picks = outreach.topup_candidates(leads, history, suppressed, latest, self.settings)
+        self.assertEqual([l["name"] for l in picks], ["Hana Oh"])
+
+    def test_ingest_lists_the_next_runs_second_contacts(self):
+        self.send()
+        meta = {"last_updated": f"{self.today}T00:00:00Z"}
+
+        def listed(days):
+            day = (self.now + timedelta(days=days)).date().isoformat()
+            stats = outreach.ingest_command(self.conn, [], [], meta, day, self.settings,
+                                            now=self.now + timedelta(days=days), backup_dir=None)
+            return [s["name"] for s in stats["second_contacts_next"]]
+
+        self.assertEqual(listed(1), [])
+        self.assertEqual(listed(2), ["Hal Reed"])
 
 
 class RunModeTests(OutreachCase):
@@ -424,7 +506,7 @@ class RunModeTests(OutreachCase):
         with open(stats["drafts"][0], "rb") as f:
             msg = message_from_bytes(f.read(), policy=policy.default)
         self.assertEqual(msg["From"], f"Ali Jone <{INBOX}>")
-        self.assertIn("mailto:", msg["List-Unsubscribe"])
+        self.assertIsNone(msg["List-Unsubscribe"])
         self.assertEqual(lint_message(msg, "first"), [])
         self.assertEqual(self.send(mode="review")["drafts_written"], 0)
 
@@ -455,6 +537,21 @@ class RunModeTests(OutreachCase):
         self.assertEqual(stats["sent_first"], 0)
         self.assertEqual(self.conn.execute("SELECT status FROM messages").fetchall()[0][0], "failed")
         self.assertEqual(self.send(now=weekday_now(1), smtp=FakeSMTP())["sent_first"], 3)
+
+    def test_each_send_opens_a_fresh_session(self):
+        # Zoho drops an idle session during the gap, so a reused one fails on the second email
+        self.add_inbox()
+        sessions = []
+
+        def connect(inbox, env):
+            sessions.append(FakeSMTP(one_shot=True))
+            return sessions[-1]
+
+        stats = outreach.run_command(self.conn, self.settings, self.now.date().isoformat(), {"SMTP_PASS": "x"},
+                                     now=self.now, sleep=self.sleeps.append, connect_smtp=connect,
+                                     drafts_dir=os.path.join(self.tmp, "drafts"))
+        self.assertEqual(stats["sent_first"], 3)
+        self.assertEqual(len(sessions), 3)
 
 
 class MatchTests(unittest.TestCase):
@@ -522,8 +619,10 @@ class MatchTests(unittest.TestCase):
 
 
 class ComposeTests(unittest.TestCase):
-    settings = Settings(sender_name="Ali Jone", sender_address_line="Karachi, Pakistan")
+    settings = Settings(sender_name="Ali Jone", sender_title="Founder & CEO", sender_website="https://drawnonward.org")
     inbox = {"address": INBOX, "display_name": "Ali Jone"}
+    node_fit = {"skills": ["Node"], "years": 8, "years_text": "8 years", "line": "skills", "family": "engineering",
+                "role": "full-stack engineer"}
     lead = {"name": "Jane Doe", "company": "Acme"}
     job = {"title": "Staff Software Engineer, Platform (Remote)", "excerpt": "React and Go", "location": "Remote",
            "terms": {"technicalDebt": ["zero to one"], "dataIntegrity": ["schema migrations"]}}
@@ -531,17 +630,20 @@ class ComposeTests(unittest.TestCase):
     def test_copy_passes_every_check(self):
         fit = match.best_fit([self.job], ROSTER)[0]
         first = compose(self.lead, fit["job"], self.inbox, "first", self.settings, fit=fit)
-        self.assertEqual(first["subject"], "Your Staff Software Engineer role")
-        self.assertIn("We have a senior full-stack engineer with 7 years of experience, including React and Go from "
-                      "your posting. They can join your team through us.", first["body"])
+        self.assertEqual(first["subject"], "Staff Software Engineer at Acme")
+        self.assertIn("Here is how a senior full-stack engineer on my team lines up with it:\n\n"
+                      "- You asked for \"React and Go\". They build with React and Go.", first["body"])
+        self.assertIn("You interview them first, and you only pay for the weeks you keep them.", first["body"])
         follow = compose(self.lead, fit["job"], self.inbox, "followup", self.settings,
                          parent_subject=first["subject"], fit=fit, parent_body=first["body"])
-        self.assertEqual(follow["subject"], "Re: Your Staff Software Engineer role")
-        self.assertIn("role. From the posting, the work involves data that has to stay correct,", follow["body"])
-        self.assertIn("The full-stack engineer I mentioned", follow["body"])
+        self.assertEqual(follow["subject"], "Re: Staff Software Engineer at Acme")
+        self.assertIn("Following up on your Staff Software Engineer role. From the posting, the work involves data "
+                      "that has to stay correct,", follow["body"])
+        self.assertIn("the full-stack engineer I mentioned", follow["body"])
         self.assertIn("went \"above and beyond what was expected.\"", first["body"])
         self.assertIn("seamlessly integrated into our company culture", follow["body"])
         self.assertIn("How it works: https://drawnonward.org/services/tech-leads-for-hire/", follow["body"])
+        self.assertNotIn("http", first["body"])
         self.assertEqual(lint_copy(first["subject"], first["body"], "first"), [])
         self.assertEqual(lint_copy(follow["subject"], follow["body"], "followup"), [])
 
@@ -569,7 +671,8 @@ class ComposeTests(unittest.TestCase):
         follow = compose(self.lead, weak, self.inbox, "followup", self.settings,
                          parent_subject="Your Staff Software Engineer role", fit=match.best_fit([weak], ROSTER)[0],
                          parent_body="We have a senior full-stack engineer with 7 years")
-        self.assertIn("One more thought on the Staff Software Engineer role.\n\n", follow["body"])
+        self.assertIn("Following up on your Staff Software Engineer role.\n\n", follow["body"])
+        self.assertIn("the full-stack engineer I mentioned", follow["body"])  # an email sent in the old shape
 
     def test_company_names_read_like_a_person_wrote_them(self):
         cases = {"OPENLANE": "Openlane", "Reflectionai": "Reflection AI", "redbee": "redbee", "Bonsai": "Bonsai",
@@ -582,10 +685,40 @@ class ComposeTests(unittest.TestCase):
         self.assertEqual(display_company("Gettyimages", "Getty Images is hiring. Ty works here."), "Getty Images")
         self.assertEqual(display_company("Getzuma", "Zuma once."), "Getzuma")
 
-    def test_full_text_adds_signature_and_opt_out(self):
+    def test_full_text_ends_with_the_signature(self):
         text = full_text("Hi Jane,\n\nShort note.", self.settings, self.inbox)
-        self.assertIn("\n-- \nAli Jone\ndrawnonward\nKarachi, Pakistan\n", text)
-        self.assertIn(f"write to {INBOX}", text)
+        self.assertTrue(text.endswith("\n-- \nAli Jone\nFounder & CEO, drawnonward\nhttps://drawnonward.org\n"))
+        self.assertNotIn("unsubscribe", text.lower())
+
+    def test_html_part_is_a_plain_business_email(self):
+        body = 'Hi Jane,\n\n- You asked for "React". They build with React.\n\nHow it works: https://x.example/a'
+        markup = full_html(body, self.settings, self.inbox)
+        self.assertIn('<li style="margin:0 0 6px">You asked for <i>&ldquo;React&rdquo;</i>. They build with React.</li>',
+                      markup)
+        self.assertIn('<a href="https://x.example/a"', markup)
+        self.assertIn(">drawnonward.org</a>", markup)
+        self.assertIn("Founder &amp; CEO, drawnonward", markup)
+        self.assertNotIn("<img", markup)
+
+    def test_quotes_the_posting_back_and_claims_only_the_roster(self):
+        posting = ("<ul><li>5+ years of software engineering experience with distributed systems</li>"
+                   "<li>Python, TypeScript/Node.js</li><li>Ping pong</li></ul><p>Founded 12 years ago.</p>")
+        lines = job_lines(posting, ROSTER)
+        self.assertEqual(lines, ["5+ years of software engineering experience with distributed systems",
+                                 "Python, TypeScript/Node.js", "Founded 12 years ago."])
+        self.assertEqual(requirement_quotes({"lines": lines}, self.node_fit),
+                         [("TypeScript/Node.js", "They build with Node.js."),
+                          ("5+ years of software engineering experience", "They have 8 years.")])
+        junior = {**self.node_fit, "years": 4, "years_text": "4 years"}
+        self.assertEqual(requirement_quotes({"lines": lines}, junior), [("TypeScript/Node.js", "They build with Node.js.")])
+        go_fit = {**self.node_fit, "skills": ["Go"]}
+        self.assertEqual(requirement_quotes({"lines": ["Stack: gRPC, Go, Rust"]}, go_fit), [])  # "Go" only echoes
+        self.assertEqual(job_lines("&lt;li&gt;React apps&lt;/li&gt;", ROSTER), ["React apps"])
+        qa_fit = {"skills": ["test automation"], "years": 5, "years_text": "5 years", "line": "qa", "family": "qa",
+                  "role": "QA engineer"}
+        self.assertEqual(requirement_quotes({"excerpt": "About us. - Build test automation frameworks with Playwright"},
+                                            qa_fit),
+                         [("Build test automation frameworks", "They have 5 years of test automation.")])
 
     def test_lint_rules(self):
         body = " ".join(["word"] * 60)
@@ -607,18 +740,20 @@ class ComposeTests(unittest.TestCase):
         self.assertIn("must start with", " ".join(t for _, t in lint_copy("Staff engineer", body, "followup")))
 
     def test_lint_message(self):
-        text = full_text(" ".join(["word"] * 60), self.settings, self.inbox)
-        msg = mail.build_message(self.inbox, "Jane Doe", "jane@acme.com", "Staff engineer", text, "<1@x>", INBOX)
+        body = " ".join(["word"] * 60)
+        text = full_text(body, self.settings, self.inbox)
+        msg = mail.build_message(self.inbox, "Jane Doe", "jane@acme.com", "Staff engineer", text,
+                                 full_html(body, self.settings, self.inbox), "<1@x>")
         self.assertEqual(lint_message(msg, "first"), [])
         self.assertIn("follow-up is missing In-Reply-To/References", lint_message(msg, "followup"))
         bad = EmailMessage()
         bad["From"] = INBOX
-        bad.set_content(text)
+        bad.set_content(body)
         bad.add_alternative('<p>hi</p><img src="https://t.example/p.gif">', subtype="html")
         errors = lint_message(bad, "first")
         self.assertTrue(any("display name" in e for e in errors))
         self.assertTrue(any("img" in e for e in errors))
-        self.assertTrue(any("List-Unsubscribe" in e for e in errors))
+        self.assertTrue(any("signature" in e for e in errors))
 
 
 class IngestTests(OutreachCase):

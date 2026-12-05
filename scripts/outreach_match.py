@@ -96,6 +96,11 @@ def _skill_re(skill):
     return _compiled[skill]
 
 
+def skill_pattern(skill):
+    """The regex a posting matches for one roster skill, the QA skills included."""
+    return dict(QA_SKILLS).get(skill) or _skill_re(skill)
+
+
 def skills_in(text, skills):
     """The given roster skills that the text names, in the order the text first names them."""
     found = []

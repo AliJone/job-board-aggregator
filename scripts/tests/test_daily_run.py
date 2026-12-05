@@ -125,6 +125,13 @@ class SummaryTests(unittest.TestCase):
         ready = summary(ingest=ingest)["ready_to_email"]
         self.assertEqual((ready["count"], ready["source"]), (7, "outreach queue"))
 
+    def test_second_contacts_are_listed_so_they_can_be_stopped(self):
+        ingest = {"sendable": 1, "next_up": [], "second_contacts_next": [
+            {"name": "Hal Reed", "title": "Head of People", "company": "Acme", "email": "hal@acme.com"}]}
+        text = render_text(summary_blocks(summary(ingest=ingest, outreach={"mode": "send"}), RECORD))
+        self.assertIn("Second contacts at the next run: 1", text)
+        self.assertIn("hal@acme.com", text)
+
     def test_empty_inputs_do_not_raise(self):
         result = build_summary([], [], {}, [], min_score=4, ready_threshold=90)
         self.assertEqual(result["shortlist"]["count"], 0)

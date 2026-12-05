@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 from enrich_leads import (
+    contact_role,
     CONFIDENCE,
     DDG_THROTTLED,
     brand_in_slug,
@@ -24,6 +25,7 @@ from enrich_leads import (
     registered_domain,
     resolve_email,
     select_decision_makers,
+    select_hiring_contacts,
     split_providers,
     verify_email,
 )
@@ -116,6 +118,27 @@ class DecisionMakerTests(unittest.TestCase):
         ]
         chosen = select_decision_makers(people, k=2)
         self.assertEqual([p["name"] for p in chosen], ["C Tech", "D Head"])
+
+    def test_contact_role(self):
+        for title in ("Head of People", "VP, People & Culture", "Talent Acquisition Manager", "HR Manager",
+                      "Director of Human Resources", "Chief People Officer", "Senior Engineering Manager",
+                      "QA Manager", "Manager, Software Engineering"):
+            self.assertEqual(contact_role(title), "hiring", title)
+        for title in ("CTO", "VP Engineering", "Director of Engineering", "Technical Recruiter",
+                      "HR Business Partner", "Product Manager", "CEO & Head of People"):
+            self.assertEqual(contact_role(title), "buyer", title)
+
+    def test_hiring_contacts_put_hr_before_engineering_managers(self):
+        people = [{"name": "A Lead", "title": "Engineering Manager"}, {"name": "B Hr", "title": "Head of People"},
+                  {"name": "C Rec", "title": "Technical Recruiter"}, {"name": "D Cto", "title": "CTO"},
+                  {"name": "E Ta", "title": "Talent Acquisition Lead"}]
+        self.assertEqual([p["name"] for p in select_decision_makers(people, k=3)], ["D Cto"])
+        self.assertEqual([p["name"] for p in select_hiring_contacts(people, 3)], ["B Hr", "E Ta", "A Lead"])
+
+    def test_linkedin_results_keep_hiring_contacts(self):
+        results = [{"title": "Sam Lee - HR Manager - Acme | LinkedIn", "href": "https://linkedin.com/in/s", "body": ""},
+                   {"title": "Ann Fox - Recruiter - Acme | LinkedIn", "href": "https://linkedin.com/in/a", "body": ""}]
+        self.assertEqual([p["name"] for p in people_from_results(results, "Acme", "brave")], ["Sam Lee"])
 
     def test_dedupe_merges_fields_from_sources(self):
         people = [

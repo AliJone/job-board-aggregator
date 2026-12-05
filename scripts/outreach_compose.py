@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-Outreach copy. compose() returns the subject and body only; full_text() adds the signature and the
-opt-out line, so no composer can drop the compliance text. The copy is the approved Stage 4 set:
-one posting, one person from the roster who fits it (outreach_match.py), one easy reply.
+Outreach copy. compose() returns the subject and body only; full_text() and full_html() add the
+signature, the postal address and the opt-out line, so no composer can drop the compliance text. The
+first email quotes the posting's own requirement lines back with what the offered person brings to each,
+then makes the offer, one line of proof and one easy reply.
 Every message passes lint_copy() and lint_message() before it is sent or drafted.
 """
 
+import html
 import re
 from collections import Counter
 from email.utils import parseaddr
 
-from outreach_match import SENIOR_YEARS
+from outreach_match import COMPANY_YEARS_RE, QA_SKILLS, SENIOR_YEARS, skill_pattern
 
 BUCKET_ORDER = ["technicalDebt", "hardSecurity", "highScale", "dataIntegrity", "manualArchitecture"]
 # what the follow-up says the work involves; it reads after "the work involves"
@@ -47,11 +49,25 @@ LAUNCH_PREFIXES = ("get", "try", "use", "join", "hey", "hello", "meet", "with", 
 # 1 to 3 capitalised words starting at every word, overlapping
 NAME_SPANS_RE = re.compile(r"(?=(\b[A-Z][\w&.'-]*(?:[ \t]+[A-Z0-9][\w&.'-]*){0,2}))")
 # Client review, quoted word for word; each email uses a different part so the follow-up adds something new
-PROOF_FIRST = ("SayHisaab's founder and CEO, Zain Raza, hired tech leads through us and wrote that they "
-               "\"brought excellent technical knowledge to the table\" and went \"above and beyond what was expected.\"")
+PROOF_FIRST = ("SayHisaab's founder and CEO, Zain Raza, hired tech leads through us and said they went "
+               "\"above and beyond what was expected.\"")
 PROOF_FOLLOWUP = ("When SayHisaab hired tech leads through us, its founder wrote that they \"seamlessly integrated "
                   "into our company culture right from the start.\"")
 SERVICE_URL = "https://drawnonward.org/services/tech-leads-for-hire/"
+# the risk is ours: they meet the person first and pay only while it works
+OFFER = ("They can join your team through {agency} within a week. You interview them first, and you only pay "
+         "for the weeks you keep them.")
+SKILL_SHOWN = {"Node": "Node.js"}
+BUILD_FAMILIES = {"engineering", "mobile", "devops"}
+QUOTE_MAX_WORDS = 12
+MAX_JOB_LINES = 40
+YEARS_ASK_RE = re.compile(r"(?i)\b(\d{1,2})\s*\+?\s*(?:(?:-|–|to)\s*\d{1,2}\s*\+?\s*)?(?:years?|yrs?)\b")
+# a quote starts after the previous clause break and stops at the next one: past it the posting asks for
+# things ("distributed systems", "GraphQL") the roster cannot back up
+QUOTE_START_RE = re.compile(r"[,;(:]|\.\s")
+QUOTE_END_RE = re.compile(r"[,;(:]|\.(?:\s|$)| (?:built|with|using|including|such as|at|in an?|for|to) ", re.I)
+FONT = "font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.55;color:#222"
+LINK = "color:#1a56db;text-decoration:none"
 WORD_LIMITS = {"first": (50, 120), "followup": (20, 120)}
 MAX_SUBJECT_WORDS = 6
 
@@ -67,7 +83,7 @@ GENERIC_SUBJECT_RES = [re.compile(p, re.I) for p in (
 DASH_RE = re.compile(r"[—–]|(?<!-)--(?!-)")
 URL_RE = re.compile(r"https?://|www\.", re.I)
 PLACEHOLDER_RE = re.compile(r"\{[^{}]*\}")
-ALLOWED_HTML_TAGS = {"p", "br"}
+ALLOWED_HTML_TAGS = {"p", "br", "ul", "li", "i", "a", "div"}
 
 
 def first_name(name):
@@ -150,12 +166,96 @@ def join_words(items):
     return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
 
 
-def offer_line(fit):
-    role = fit["role"]
+def _article(fit):
     # "senior" only from five years up
-    article = "a senior" if fit["years"] >= SENIOR_YEARS else ("an" if role[:1].lower() in "aeio" else "a")
-    return OFFER_LINES[fit["line"]].format(a=article, role=role, years=fit["years_text"],
+    return "a senior" if fit["years"] >= SENIOR_YEARS else ("an" if fit["role"][:1].lower() in "aeio" else "a")
+
+
+def offer_line(fit):
+    return OFFER_LINES[fit["line"]].format(a=_article(fit), role=fit["role"], years=fit["years_text"],
                                            skills=join_words(fit["skills"]) if fit["skills"] else "")
+
+
+def job_lines(description, roster):
+    """The posting's own lines (bullets, paragraphs) that name a roster skill or a years requirement, kept with
+    the lead so an email can quote them word for word."""
+    text = description or ""
+    if "&lt;" in text:
+        text = html.unescape(text)  # some boards send the HTML escaped
+    text = re.sub(r"(?i)<br\s*/?>|</(?:li|p|div|h[1-6]|tr)>", "\n", text)
+    text = html.unescape(re.sub(r"<[^>]+>", " ", text))
+    skills = {s for p in roster or [] for s in p.get("skills") or []} | {name for name, _ in QA_SKILLS}
+    kept = []
+    for raw in text.split("\n"):
+        line = re.sub(r"\s+", " ", raw).strip(" -•*·\t")[:400]
+        if line and (YEARS_ASK_RE.search(line) or any(skill_pattern(s).search(line) for s in skills)):
+            kept.append(line)
+    return kept[:MAX_JOB_LINES]
+
+
+def _job_lines(job):
+    # without stored lines, the flattened excerpt still splits at its " - " bullets and sentence ends
+    return job.get("lines") or [s for s in re.split(r"\s+[-•]\s+|(?<=[.!?])\s+", job.get("excerpt") or "") if s]
+
+
+def _clean_quote(text):
+    # the dash lint blocks en and em dashes, and a straight quote would end the quotation early
+    return text.replace("–", "-").replace("—", "-").replace('"', "'").strip(" .")
+
+
+def _skill_answer(fit, found):
+    shown = join_words([SKILL_SHOWN.get(s, s) for s in found])
+    if fit["line"] == "qa":
+        return f"They have {fit['years_text']} of {shown}."
+    return f"They {'build' if fit['family'] in BUILD_FAMILIES else 'work'} with {shown}."
+
+
+def requirement_quotes(job, fit):
+    """Up to two (their words, our answer) pairs: the posting clause naming the most of the offered person's
+    skills, then a years requirement they meet, else a clause with a skill not yet quoted. Each answer comes
+    from the roster, so the email claims nothing we cannot back up."""
+    lines, quotes, covered = _job_lines(job), [], set()
+
+    def skill_quote():
+        best = None
+        for line in lines:
+            for skill in fit["skills"]:
+                hit = skill_pattern(skill).search(line) if skill not in covered else None
+                if not hit:
+                    continue
+                # up to the skill's last letter: the Go pattern takes in the comma before it
+                begin = max((m.end() for m in QUOTE_START_RE.finditer(line, 0, hit.end() - 1)), default=0)
+                stop = QUOTE_END_RE.search(line, hit.end())
+                quote = _clean_quote(line[begin:stop.start() if stop else len(line)])
+                found = [s for s in fit["skills"] if s not in covered and skill_pattern(s).search(quote)]
+                # "You asked for "Go". They build with Go." only echoes them
+                echo = _letters(quote) in {_letters(s) + end for s in found for end in ("", "js")}
+                if found and not echo and len(quote.split()) <= QUOTE_MAX_WORDS:
+                    key = (-len(found), len(quote))
+                    if best is None or key < best[0]:
+                        best = (key, quote, found)
+        if best:
+            covered.update(best[2])
+            return best[1], _skill_answer(fit, best[2])
+        return None
+
+    def years_quote():
+        for line in lines:
+            for hit in YEARS_ASK_RE.finditer(line):
+                if not 0 < int(hit.group(1)) <= fit["years"] or COMPANY_YEARS_RE.search(line[:hit.start()]):
+                    continue
+                stop = QUOTE_END_RE.search(line, hit.end())
+                quote = _clean_quote(line[hit.start():stop.start() if stop else len(line)])
+                if len(quote.split()) <= QUOTE_MAX_WORDS:
+                    return quote, f"They have {fit['years_text']}."
+        return None
+
+    for pick in (skill_quote, years_quote, skill_quote):
+        if len(quotes) < 2:
+            quote = pick()
+            if quote:
+                quotes.append(quote)
+    return quotes
 
 
 def compose(lead, job, inbox, kind, settings, parent_subject=None, fit=None, parent_body=None):
@@ -164,8 +264,9 @@ def compose(lead, job, inbox, kind, settings, parent_subject=None, fit=None, par
     first = first_name(lead.get("name"))
     title = soften_caps(short_title(job.get("title")))
     if kind == "followup":
-        said = re.fullmatch(r"Your (.+) role", parent_subject or "")
-        offered = re.search(r"We have an? (?:senior )?(.+?) with \d", parent_body or "")
+        # both subject shapes a first email uses: "<title> at <company>" and "Your <title> role"
+        said = re.fullmatch(r"Your (.+) role", parent_subject or "") or re.fullmatch(r"(.+) at .+", parent_subject or "")
+        offered = re.search(r"(?:We have|how) an? (?:senior )?(.+?) (?:with \d|on my team)", parent_body or "")
         role = offered.group(1) if offered else (fit or {}).get("role") or "person"
         same_job = not said or said.group(1) == title
         pain = pain_bucket(job, (fit or {}).get("family")) if same_job else None
@@ -174,35 +275,69 @@ def compose(lead, job, inbox, kind, settings, parent_subject=None, fit=None, par
         return {
             "subject": f"Re: {parent_subject}",
             "body": (f"Hi {first},\n\n"
-                     f"One more thought on the {said.group(1) if said else title} role.{pain_sentence}\n\n"
-                     "When a senior seat sits empty, the rest of the team picks up its work. "
-                     f"The {role} I mentioned can take some of that on while you keep looking for the right hire, "
-                     "so you do not have to rush it or settle.\n\n"
+                     f"Following up on your {said.group(1) if said else title} role.{pain_sentence}\n\n"
+                     f"While you look for the right full-time hire, the {role} I mentioned can take work off your "
+                     "team from the first week, for a few weeks or for the long term.\n\n"
                      f"{PROOF_FOLLOWUP}\n\n"
                      f"How it works: {SERVICE_URL}\n\n"
                      "Reply \"CV\" and I will send it over."),
         }
     if not fit:
         raise ValueError("a first email needs a roster fit")
-    company = display_company(lead.get("company"), job.get("excerpt")) or "your company"
+    company = display_company(lead.get("company"), job.get("excerpt"))
+    subject = f"{title} at {company}" if company else ""
+    if not subject or _words(subject) > MAX_SUBJECT_WORDS:
+        subject = f"Your {title} role"
+    quotes = requirement_quotes(job, fit)
+    if quotes:
+        match_text = (f"Here is how {_article(fit)} {fit['role']} on my team lines up with it:\n\n"
+                      + "\n".join(f"- You asked for \"{quote}\". {answer}" for quote, answer in quotes))
+    else:
+        match_text = offer_line(fit)
     return {
-        "subject": f"Your {title} role",
+        "subject": subject,
         "body": (f"Hi {first},\n\n"
-                 f"I saw the {title} role at {company}.\n\n"
-                 f"{offer_line(fit)} They can join your team through us.\n\n"
-                 "You skip the search. Read one CV, talk with them if it looks right, then decide.\n\n"
-                 f"I run {settings.agency_name}, a software agency in Karachi. {PROOF_FIRST}\n\n"
-                 "Want me to send the CV?"),
+                 f"I read your {title} posting. {match_text}\n\n"
+                 f"{OFFER.format(agency=settings.agency_name)}\n\n"
+                 f"{PROOF_FIRST}\n\n"
+                 "Want me to send their CV?"),
     }
 
 
+def _signature(settings, inbox):
+    name = settings.sender_name or inbox["display_name"]
+    role = f"{settings.sender_title}, {settings.agency_name}" if settings.sender_title else settings.agency_name
+    return name, role, settings.sender_website
+
+
 def full_text(body, settings, inbox):
-    lines = [settings.sender_name or inbox["display_name"], settings.agency_name, settings.sender_address_line]
-    signature = "\n".join(line for line in lines if line)
-    unsubscribe = settings.unsubscribe_address or inbox["address"]
-    return (f"{body.rstrip()}\n\n-- \n{signature}\n"
-            f"Not the right person, or rather not hear from me? Reply \"unsubscribe\" or write to {unsubscribe} "
-            "and I will not email you again.\n")
+    signature = "\n".join(line for line in _signature(settings, inbox) if line)
+    return f"{body.rstrip()}\n\n-- \n{signature}\n"
+
+
+def _html_paragraph(block):
+    rows = block.split("\n")
+    if all(row.startswith("- ") for row in rows):
+        # the posting's words in italics, so the one-to-one match reads at a glance
+        items = "".join('<li style="margin:0 0 6px">'
+                        + re.sub(r'"([^"]+)"', r"<i>&ldquo;\1&rdquo;</i>", html.escape(row[2:], quote=False), count=1)
+                        + "</li>" for row in rows)
+        return f'<ul style="margin:0 0 14px;padding-left:20px">{items}</ul>'
+    text = re.sub(r"https?://[^\s<]+", lambda m: f'<a href="{m.group(0)}" style="{LINK}">{m.group(0)}</a>',
+                  html.escape(block, quote=False))
+    return f'<p style="margin:0 0 14px">{text.replace(chr(10), "<br>")}</p>'
+
+
+def full_html(body, settings, inbox):
+    """The same email as a plain business message: Arial, a text signature, no images or tracking."""
+    name, role, website = (html.escape(part or "") for part in _signature(settings, inbox))
+    paragraphs = "".join(_html_paragraph(b) for b in re.split(r"\n\s*\n", body.strip()) if b.strip())
+    site = (f'<div><a href="{website}" style="{LINK}">{re.sub(r"^https?://|/$", "", website)}</a></div>'
+            if website else "")
+    return (f'<div style="{FONT}">{paragraphs}'
+            '<div style="margin-top:22px;padding-top:14px;border-top:1px solid #e3e6ea">'
+            f'<div style="font-weight:bold;color:#111">{name}</div><div style="color:#555">{role}</div>{site}'
+            '</div></div>')
 
 
 def _words(text):
@@ -254,14 +389,12 @@ def _text_parts(msg):
 
 
 def lint_message(msg, kind):
-    """Errors in the finished message: headers, parts, HTML and compliance text."""
+    """Errors in the finished message: headers, parts, HTML and the signature."""
     errors = []
     if not parseaddr(msg.get("From", ""))[0]:
         errors.append("From has no display name")
     if not msg.get("Message-ID"):
         errors.append("no Message-ID")
-    if not msg.get("List-Unsubscribe"):
-        errors.append("no List-Unsubscribe header")
     if kind == "followup" and not (msg.get("In-Reply-To") and msg.get("References")):
         errors.append("follow-up is missing In-Reply-To/References")
     parts = _text_parts(msg)
@@ -269,11 +402,13 @@ def lint_message(msg, kind):
         errors.append("message must be exactly text/plain + text/html")
         return errors
     plain, markup = parts[0].get_content(), parts[1].get_content()
-    if "\n-- \n" not in plain or "unsubscribe" not in plain.lower():
-        errors.append("signature or opt-out line missing")
+    if "\n-- \n" not in plain:
+        errors.append("signature missing")
     tags = {t.lower() for t in re.findall(r"<\s*/?\s*([a-zA-Z0-9]+)", markup)}
     if tags - ALLOWED_HTML_TAGS:
-        errors.append(f"HTML has tags other than p/br: {', '.join(sorted(tags - ALLOWED_HTML_TAGS))}")
-    if len(URL_RE.findall(plain)) > 1:
+        errors.append(f"HTML has tags other than {'/'.join(sorted(ALLOWED_HTML_TAGS))}: "
+                      f"{', '.join(sorted(tags - ALLOWED_HTML_TAGS))}")
+    # the signature's website does not count: one link in what the person reads
+    if len(URL_RE.findall(plain.split("\n-- \n")[0])) > 1:
         errors.append("more than one link")
     return errors

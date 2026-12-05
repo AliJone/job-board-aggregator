@@ -81,6 +81,15 @@ SENIORITY_RULES = [
 ]
 TECH_RE = re.compile(r"\b(engineering|engineer|technolog\w*|technical|software|platform|product|data|"
                      r"infrastructure|cto|cio|cpo|founder|ceo|architect|devops|security)\b", re.I)
+# The second contact at a company is whoever runs hiring: an HR, people or talent leader, a talent-acquisition
+# lead, or an engineering manager. Recruiters, coordinators and HR business partners are left out.
+HR_AREA = r"(?:hr|human resources|people|talent acquisition|talent|recruiting|recruitment)"
+HR_LEAD_RE = re.compile(
+    rf"\b(?:chief people|chief human resources|chro)\b"
+    rf"|\b(?:head|vp|vice president|svp|director|lead|manager)\b,?\s+(?:of\s+)?{HR_AREA}\b"
+    rf"|\b{HR_AREA}\s+(?:operations\s+|business\s+)?(?:head|director|lead|manager)\b", re.I)
+ENG_MANAGER_RE = re.compile(r"\b(?:(?:engineering|development|qa|quality assurance|test) manager"
+                            r"|manager,? (?:of )?(?:software )?engineering|hiring manager)\b", re.I)
 
 # Hosts that can never be the company's own website.
 NON_COMPANY_DOMAINS = {
@@ -244,12 +253,21 @@ def seniority(title):
     return max((level for rx, level in SENIORITY_RULES if rx.search(title or "")), default=-1)
 
 
+def contact_role(title):
+    """'hiring' for the people who run hiring (see HR_LEAD_RE), emailed after the decision maker;
+    'buyer' for everyone else, C-level always."""
+    title = title or ""
+    if seniority(title) < 3 and (HR_LEAD_RE.search(title) or ENG_MANAGER_RE.search(title)):
+        return "hiring"
+    return "buyer"
+
+
 def select_decision_makers(people, k=3):
     """Most senior technical buyers first; C-level kept regardless of function."""
     scored = []
     for p in people:
         level = seniority(p.get("title"))
-        if level < 0:
+        if level < 0 or contact_role(p.get("title")) == "hiring":
             continue
         tech = 1 if TECH_RE.search(p.get("title") or "") else 0
         if level < 3 and not tech:
@@ -257,6 +275,19 @@ def select_decision_makers(people, k=3):
         scored.append((level, tech, 1 if p.get("email") else 0, p))
     scored.sort(key=lambda t: (-t[0], -t[1], -t[2], t[3]["name"].lower()))
     return [t[3] for t in scored[:k]]
+
+
+def select_hiring_contacts(people, k=2):
+    """HR, people and talent leaders first, then engineering managers; most senior first within each."""
+    scored = []
+    for p in people:
+        title = p.get("title") or ""
+        if contact_role(title) != "hiring":
+            continue
+        scored.append((0 if HR_LEAD_RE.search(title) else 1, -seniority(title), 0 if p.get("email") else 1,
+                       p["name"].lower(), p))
+    scored.sort(key=lambda t: t[:4])
+    return [t[-1] for t in scored[:k]]
 
 
 def dedupe_people(people):
@@ -362,6 +393,11 @@ def linkedin_query(company):
     return f'"{company}" (CTO OR "VP Engineering" OR "Head of Engineering" OR founder OR CEO) site:linkedin.com/in'
 
 
+def hiring_query(company):
+    return (f'"{company}" ("Head of People" OR "Head of Talent" OR "HR Director" OR "Talent Acquisition" OR '
+            f'"Engineering Manager") site:linkedin.com/in')
+
+
 def brand_in_slug(listed_company, company, domain):
     """Profiles say 'HighLevel' where the job board says 'Gohighlevel': accept a profile company of 5+
     letters found inside the posting's company name or the site's domain label."""
@@ -377,7 +413,7 @@ def people_from_results(results, company, source, domain=None):
         if not parsed:
             continue
         name, role, listed_company = parsed
-        if seniority(role) < 0:
+        if seniority(role) < 0 and contact_role(role) != "hiring":
             continue
         if not (company_mentioned(company, f"{role} {listed_company} {r.get('body', '')}")
                 or brand_in_slug(listed_company, company, domain)):
@@ -568,9 +604,10 @@ LLM_SYSTEM = (
     "You clean up B2B lead research. Use only the evidence given; never invent names, emails or "
     "phone numbers. Return strict JSON with keys: domain (string or null), people (list of "
     "{name, title, linkedin}), emails (business addresses on the company domain), phones "
-    "(company phone numbers). Keep only people who currently hold a C-level, founder, VP, head or "
-    "director role in engineering, technology or product at the named company. Add people named "
-    "with such a title in the site text."
+    "(company phone numbers). Keep only people at the named company who currently hold a C-level, "
+    "founder, VP, head or director role in engineering, technology or product, lead HR, people, "
+    "talent or recruiting, or manage an engineering team. Add people named with such a title in the "
+    "site text."
 )
 
 
@@ -593,8 +630,9 @@ def llm_cleanup(client, company, domain, people, emails, phones, site_text, snip
 # PIPELINE
 # ============================================================
 
-def discover_people(company, domain, searchers, providers, k):
-    """Collect candidates from search engines, Apollo, then Hunter/Tomba domain search if still short."""
+def discover_people(company, domain, searchers, providers, k, hiring=0):
+    """Collect candidates from search engines, Apollo, then Hunter/Tomba domain search if still short.
+    hiring: how many hiring contacts to look for as well."""
     people, pattern, pattern_source = [], None, None
     for label, search in searchers:
         people += people_from_results(search(linkedin_query(company)), company, label, domain)
@@ -604,6 +642,14 @@ def discover_people(company, domain, searchers, providers, k):
     apollo = providers.get("apollo")
     if domain and apollo:
         people += apollo.people_search(domain)
+        if hiring:
+            people += apollo.people_search(domain, apollo.HIRING_TITLES, apollo.HIRING_SENIORITIES)
+    # Apollo's search is free; a web search for hiring contacts runs only when it comes up short, so the
+    # decision-maker searches keep most of Brave's monthly allowance
+    for label, search in searchers if hiring else []:
+        if len(select_hiring_contacts(dedupe_people(people), hiring)) >= hiring:
+            break
+        people += people_from_results(search(hiring_query(company)), company, label, domain)
 
     if domain:
         for key in ("hunter", "tomba"):
@@ -655,7 +701,8 @@ def enrich_company(entry, ddg, session, providers, client, args):
     print(f"  domain: {domain or 'not found'}")
 
     emails, phones, site_text = fetch_site_contacts(domain, session) if domain else ([], [], "")
-    people, pattern, pattern_source = discover_people(company, domain, searchers, providers, args.people)
+    hiring_k = getattr(args, "hiring", 0)
+    people, pattern, pattern_source = discover_people(company, domain, searchers, providers, args.people, hiring_k)
     print(f"  candidates: {len(people)} | site: {len(emails)} emails, {len(phones)} phones")
 
     if client and (site_results or people or emails or site_text):  # nothing found: save the free daily calls
@@ -669,7 +716,7 @@ def enrich_company(entry, ddg, session, providers, client, args):
             emails = sorted(set(emails) | {str(e).lower() for e in cleaned.get("emails") or [] if EMAIL_RE.fullmatch(str(e))})
             phones = sorted(set(phones) | {normalize_phone(str(p)) for p in cleaned.get("phones") or []})
 
-    leaders = select_decision_makers(people, args.people)
+    leaders = select_decision_makers(people, args.people) + select_hiring_contacts(people, hiring_k)
     if domain and not pattern:
         pattern, pattern_source = detect_pattern([p["name"] for p in people], emails, domain)
 
@@ -789,6 +836,8 @@ def main():
                         help="companies to enrich, 0 = all; OpenRouter free tier allows ~50 requests/day")
     parser.add_argument("--min-score", type=int, default=4, help="minimum best lead_intent_score per company")
     parser.add_argument("--people", type=int, default=3, help="decision makers to resolve per company")
+    parser.add_argument("--hiring", type=int, default=2,
+                        help="HR, talent or engineering-manager contacts to resolve per company (0 = none)")
     parser.add_argument("--min-confidence", type=int, default=70,
                         help="stop spending provider credits once an email reaches this confidence")
     parser.add_argument("--no-llm", action="store_true", help="skip the OpenRouter cleanup pass")

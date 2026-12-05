@@ -203,7 +203,10 @@ ranks companies by best `lead_intent_score`, then total score, then job count,
 and enriches the top N (default 40 with a best score of 4 or more). For each
 company it keeps the top `--people` (default 3) decision makers: C-level and
 founders regardless of function, plus VP, head and director roles in
-engineering, technology or product.
+engineering, technology or product. It also keeps up to `--hiring` (default 2)
+people who run hiring: HR, people and talent leaders and talent-acquisition
+leads first, then engineering managers. Recruiters, coordinators and HR
+business partners are left out.
 
 ### Providers
 
@@ -237,7 +240,9 @@ them offers API access on a free plan.
 2. Candidates from Brave (first, when keyed) and `SEARCH_BACKENDS` LinkedIn
    results (DuckDuckGo refuses datacenter addresses; `none` skips it), Apollo people
    search, and Hunter or Tomba domain search when fewer than `--people`
-   decision makers were found so far. Records for the same person are merged.
+   decision makers were found so far. One more Apollo search looks for the
+   hiring contacts, and one more LinkedIn search only when Apollo finds fewer
+   than `--hiring`. Records for the same person are merged.
 3. Published emails and phones from the company's home, contact, about, team
    and leadership pages.
 4. One OpenRouter call to drop non-buyers and add people named with a senior
@@ -381,9 +386,8 @@ bounces are reported with `stop`.
 **Modes** (`OUTREACH_MODE`). `off` sends nothing and spends no credits.
 `review` writes each email as an `.eml` file to
 `scripts/output/drafts/YYYY-MM-DD/` and spends verification credits. `send`
-delivers through inboxes that are `ready`, and only once `SENDER_ADDRESS_LINE`
-holds a postal address (US law wants one in every commercial email). The copy
-is under **The email** below.
+delivers through inboxes that are `ready`. The copy is under **The email**
+below.
 
 **Each evening:**
 
@@ -405,12 +409,19 @@ is under **The email** below.
    to `runs/YYYY-MM-DD.queue.csv` (attached to the summary) and the database is
    copied to `scripts/output/backups/` (14 kept).
 
-**Who gets a first email.** A verified address (confidence 90 or more), one
-person per company (the most senior, an engineering buyer first), a company
-whose job was still listed in the latest scrape, and no email to that company
-in the last 90 days, and a posting someone on the team fits. Never role
-addresses (info@, sales@, ...), never the sending domain, never a stopped
-address or domain.
+**Who gets a first email.** A verified address (confidence 90 or more), a
+company whose job was still listed in the latest scrape, and a posting someone
+on the team fits. The decision maker goes first (the most senior, an
+engineering buyer first). Nobody else at that company is emailed for 90 days,
+with one exception: 3 days later (`OUTREACH_SECOND_CONTACT_DAYS`, 0 turns it
+off) the person who runs hiring gets the same kind of first email, with its own
+follow-up. The top-up verifies their address during those 3 days. Someone who
+runs hiring is emailed first only once the top-up has tried every decision
+maker there and found no address. A reply or unsubscribe from anyone at the
+company, reported with `stop`, cancels every pending email there. The summary
+lists the next run's second contacts; to hold one back, run `stop EMAIL
+--reason other`. Never role addresses (info@, sales@, ...), never the sending
+domain, never a stopped address or domain.
 
 **The team and the match.** `data/talent.json` lists the people we can offer.
 It is gitignored because the repo is public; copy it to the server like
@@ -442,41 +453,47 @@ company's own "14 years of experience" is ignored), or when it needs someone on
 site: residency, clearance, in-office, or hybrid outside a remote location
 (`location_blocker`).
 
-**The email.** Subject `Your <job title> role`. The first email:
+**The email.** Subject `<job title> at <company>`, or `Your <job title> role`
+when that runs past 6 words. The first email:
 
 ```
 Hi <first name>,
 
-I saw the <job title> role at <company>.
+I read your <job title> posting. Here is how a senior <role> on my team lines
+up with it:
 
-We have a senior <role> with <years> of experience, including <shared skills>
-from your posting. They can join your team through us.
+- You asked for "<their words>". They build with <shared skills>.
+- You asked for "<N+ years of ...>". They have <years>.
 
-You skip the search. Read one CV, talk with them if it looks right, then decide.
+They can join your team through drawnonward within a week. You interview them
+first, and you only pay for the weeks you keep them.
 
-I run drawnonward, a software agency in Karachi. SayHisaab's founder and CEO,
-Zain Raza, hired tech leads through us and wrote that they "brought excellent
-technical knowledge to the table" and went "above and beyond what was expected."
+SayHisaab's founder and CEO, Zain Raza, hired tech leads through us and said
+they went "above and beyond what was expected."
 
-Want me to send the CV?
+Want me to send their CV?
 ```
 
-QA names one skill with its own years ("5 years of test automation, which your
-posting asks for"); design and DevOps without listed tools give role and years;
-project management adds "and multiple certifications". "senior" is used from 5
-years up. The person is never named in the email, and the roster needs no names;
+The quotes are the posting's own words. Ingest keeps the posting lines that
+name a roster skill or a years requirement (`lines` in the job snapshot). The
+email quotes the clause around the skill and stops at the next comma, "with",
+"using" or "built", so it never quotes what the roster cannot back up
+("distributed systems", "GraphQL"), and never a bare skill name ("Go"). A years
+line is quoted only when the person has at least that many years. With nothing
+to quote, the line reads "We have a senior <role> with <years> of experience,
+including <shared skills> from your posting." QA names one skill with its own
+years; "senior" is used from 5 years up. The person is never named in the email, and the roster needs no names;
 the summary's Offered column shows the profile the email pitched. The follow-up, 7 days later in the same
 thread:
 
 ```
 Hi <first name>,
 
-One more thought on the <job title> role. From the posting, the work involves
+Following up on your <job title> role. From the posting, the work involves
 <phrase>, which is hard to put on hold.
 
-When a senior seat sits empty, the rest of the team picks up its work. The
-<role> I mentioned can take some of that on while you keep looking for the right
-hire, so you do not have to rush it or settle.
+While you look for the right full-time hire, the <role> I mentioned can take
+work off your team from the first week, for a few weeks or for the long term.
 
 When SayHisaab hired tech leads through us, its founder wrote that they
 "seamlessly integrated into our company culture right from the start."
@@ -485,6 +502,11 @@ How it works: https://drawnonward.org/services/tech-leads-for-hire/
 
 Reply "CV" and I will send it over.
 ```
+
+Every email ends with the signature (`SENDER_NAME` or the inbox display name,
+`SENDER_TITLE` with the agency, `SENDER_WEBSITE`) and nothing after it. The HTML part is
+the same text in Arial with that signature: no images, no tracking and no
+List-Unsubscribe header, which would make Gmail show a mailing-list button.
 
 The sentence about the posting is used only for engineering and DevOps roles,
 and only when a bucket matched an unambiguous phrase: "technical debt" or

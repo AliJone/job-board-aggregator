@@ -20,6 +20,8 @@ DB_FILE = os.path.join(SCRIPT_DIR, "output", "outreach.db")
 SCHEMA_VERSION = 1
 CONTACTED = ("sending", "sent")  # a crash mid-send leaves 'sending', which still counts as contacted
 STOP_REASONS = ("replied", "unsubscribed", "bounced", "other")
+# a reply or opt-out from one person ends the emails to everyone at their company
+COMPANY_STOP_REASONS = ("replied", "unsubscribed")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS inboxes (
@@ -365,6 +367,13 @@ class ContactHistory:
         self.name_domains = set(name_domains)
         self.recent_companies = set(recent_companies)
         self.recent_domains = set(recent_domains)
+        # company key or domain -> {message id: local day} of first emails inside the cooldown
+        self.company_firsts = {}
+        # company keys and domains where someone replied or opted out inside the cooldown
+        self.stopped_companies = set()
+        # companies whose decision maker the top-up has not tried yet (set by outreach.queue_rows)
+        self.buyer_pending = set()
+        self.today = None
 
     def add(self, lead, domain=None):
         self.email_keys.add(lead["email_key"])
@@ -376,12 +385,15 @@ class ContactHistory:
             self.name_domains.add((lead["name_key"], domain))
             self.recent_domains.add(domain)
         self.recent_companies.add(lead["company_key"])
+        for key in {lead["company_key"], domain} - {None, ""}:
+            self.company_firsts.setdefault(key, {})[("run", lead["person_key"])] = self.today
 
 
 def contact_history(conn, cooldown_since):
     rows = conn.execute(
-        "SELECT m.email_key, m.person_key, m.company_key, m.domain, m.sent_at, m.created_at, l.linkedin_key, "
-        "l.name_key FROM messages m JOIN leads l ON l.id = m.lead_id WHERE m.status IN ('sending', 'sent')").fetchall()
+        "SELECT m.id, m.kind, m.day, m.email_key, m.person_key, m.company_key, m.domain, m.sent_at, m.created_at, "
+        "l.linkedin_key, l.name_key FROM messages m JOIN leads l ON l.id = m.lead_id "
+        "WHERE m.status IN ('sending', 'sent')").fetchall()
     history = ContactHistory()
     for r in rows:
         history.email_keys.add(r["email_key"])
@@ -394,6 +406,13 @@ def contact_history(conn, cooldown_since):
             history.recent_companies.add(r["company_key"])
             if r["domain"]:
                 history.recent_domains.add(r["domain"])
+            if r["kind"] == "first":
+                for key in {r["company_key"], r["domain"]} - {None, ""}:
+                    history.company_firsts.setdefault(key, {})[r["id"]] = r["day"]
+    marks = ", ".join("?" for _ in COMPANY_STOP_REASONS)
+    for r in conn.execute(f"SELECT DISTINCT l.company_key, l.domain FROM events e JOIN leads l ON l.id = e.lead_id "
+                          f"WHERE e.kind IN ({marks}) AND e.created_at >= ?", (*COMPANY_STOP_REASONS, cooldown_since)):
+        history.stopped_companies |= {r["company_key"], r["domain"]} - {None, ""}
     return history
 
 
@@ -431,10 +450,12 @@ def followup_still_due(conn, parent_pk):
     return bool(row and row[0])
 
 
-def cancel_followups(conn, key=None, domain=None):
-    """Clears the follow-up on every first email to this mailbox (or domain). Returns the threads touched."""
+def cancel_followups(conn, key=None, domain=None, company_key=None):
+    """Clears the follow-up on every first email to this mailbox, domain or company. Returns the threads touched."""
     if key:
         where, args = "email_key = ?", (key,)
+    elif company_key:
+        where, args = "company_key = ?", (company_key,)
     else:
         where, args = "(domain = ? OR email_key LIKE ?)", (domain, f"%@{domain}")
     rows = _rows(conn.execute(f"SELECT * FROM messages WHERE kind = 'first' AND followup_due IS NOT NULL AND {where}",

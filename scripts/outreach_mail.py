@@ -4,9 +4,7 @@ Message building and SMTP sending for outreach. Sending only: Zoho's free plan h
 replies, bounces and unsubscribes are reported by hand with `outreach.py stop`.
 """
 
-import html
 import os
-import re
 import secrets
 import smtplib
 import ssl
@@ -19,26 +17,19 @@ def new_message_id(address):
     return f"<{secrets.token_hex(12)}@{domain}>"
 
 
-def text_to_html(text):
-    """Paragraphs and line breaks only: no styling, images, tracking or links beyond what the text says."""
-    paragraphs = [p for p in re.split(r"\n\s*\n", (text or "").strip()) if p.strip()]
-    return "".join("<p>" + html.escape(p).replace("\n", "<br>") + "</p>" for p in paragraphs)
-
-
-def build_message(inbox, to_name, to_email, subject, text, message_id, unsubscribe, in_reply_to=None):
+def build_message(inbox, to_name, to_email, subject, text, html_body, message_id, in_reply_to=None):
     msg = EmailMessage()
     msg["Message-ID"] = message_id
     msg["Date"] = formatdate(localtime=False, usegmt=True)
     msg["From"] = formataddr((inbox["display_name"], inbox["address"]))
     msg["To"] = formataddr((to_name, to_email)) if to_name else to_email
     msg["Subject"] = subject
-    # mailto only: RFC 8058 one-click needs an HTTPS endpoint, and Gmail still shows the link
-    msg["List-Unsubscribe"] = f"<mailto:{unsubscribe}?subject=unsubscribe>"
+    # no List-Unsubscribe: it makes Gmail show a mailing-list button, and one person writing does not need it
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to
         msg["References"] = in_reply_to
     msg.set_content(text)
-    msg.add_alternative(text_to_html(text), subtype="html")
+    msg.add_alternative(html_body, subtype="html")
     return msg
 
 
