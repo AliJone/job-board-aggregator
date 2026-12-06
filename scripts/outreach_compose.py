@@ -65,7 +65,11 @@ YEARS_ASK_RE = re.compile(r"(?i)\b(\d{1,2})\s*\+?\s*(?:(?:-|–|to)\s*\d{1,2}\s*
 # a quote starts after the previous clause break and stops at the next one: past it the posting asks for
 # things ("distributed systems", "GraphQL") the roster cannot back up
 QUOTE_START_RE = re.compile(r"[,;(:]|\.\s")
-QUOTE_END_RE = re.compile(r"[,;(:]|\.(?:\s|$)| (?:built|with|using|including|such as|at|in an?|for|to) ", re.I)
+QUOTE_END_RE = re.compile(r"[,;(:]|\.(?:\s|$)| (?:built|with|using|including|such as|at|in an?|for|to) | https?\b",
+                          re.I)
+# a clause that starts mid-list ("and React") reads as a fragment; without the joining word it is the skill alone,
+# which the echo check then drops
+LEAD_JOINER_RE = re.compile(r"^(?:(?:and|or|but|plus|including|such as|as well as|&)\s+)+", re.I)
 FONT = "font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.55;color:#222"
 LINK = "color:#1a56db;text-decoration:none"
 WORD_LIMITS = {"first": (50, 120), "followup": (20, 120)}
@@ -194,12 +198,17 @@ def job_lines(description, roster):
 
 
 def _job_lines(job):
-    # without stored lines, the flattened excerpt still splits at its " - " bullets and sentence ends
-    return job.get("lines") or [s for s in re.split(r"\s+[-•]\s+|(?<=[.!?])\s+", job.get("excerpt") or "") if s]
+    # without stored lines, the flattened excerpt still splits at its " - " bullets and sentence ends, and at
+    # the tags of boards that send escaped HTML, which survive flattening as literal text
+    if job.get("lines"):
+        return job["lines"]
+    text = html.unescape(job.get("excerpt") or "")
+    return [s.strip() for s in re.split(r"<[^>]+>|\s+[-•]\s+|(?<=[.!?])\s+", text) if s.strip()]
 
 
 def _clean_quote(text):
     # the dash lint blocks en and em dashes, and a straight quote would end the quotation early
+    text = LEAD_JOINER_RE.sub("", text.strip(" ."))
     return text.replace("–", "-").replace("—", "-").replace('"', "'").strip(" .")
 
 
@@ -227,7 +236,8 @@ def requirement_quotes(job, fit):
                 begin = max((m.end() for m in QUOTE_START_RE.finditer(line, 0, hit.end() - 1)), default=0)
                 stop = QUOTE_END_RE.search(line, hit.end())
                 quote = _clean_quote(line[begin:stop.start() if stop else len(line)])
-                found = [s for s in fit["skills"] if s not in covered and skill_pattern(s).search(quote)]
+                # some patterns need the separator before the word ("Go" after a comma), which the cut removed
+                found = [s for s in fit["skills"] if s not in covered and skill_pattern(s).search(f", {quote}")]
                 # "You asked for "Go". They build with Go." only echoes them
                 echo = _letters(quote) in {_letters(s) + end for s in found for end in ("", "js")}
                 if found and not echo and len(quote.split()) <= QUOTE_MAX_WORDS:
@@ -246,8 +256,11 @@ def requirement_quotes(job, fit):
                     continue
                 stop = QUOTE_END_RE.search(line, hit.end())
                 quote = _clean_quote(line[hit.start():stop.start() if stop else len(line)])
-                if len(quote.split()) <= QUOTE_MAX_WORDS:
-                    return quote, f"They have {fit['years_text']}."
+                # up to "experience": what follows it ("building complex") reads cut off, and a clause without
+                # it names work the roster cannot back ("3 years working on B2B SaaS platforms")
+                cut = re.search(r"\bexperience\b", quote, re.I)
+                if cut and len(quote[:cut.end()].split()) <= QUOTE_MAX_WORDS:
+                    return quote[:cut.end()], f"They have {fit['years_text']}."
         return None
 
     for pick in (skill_quote, years_quote, skill_quote):
@@ -258,7 +271,7 @@ def requirement_quotes(job, fit):
     return quotes
 
 
-def compose(lead, job, inbox, kind, settings, parent_subject=None, fit=None, parent_body=None):
+def compose(lead, job, inbox, kind, settings, parent_subject=None, fit=None, parent_body=None, quote_posting=True):
     """lead: the queue row; job: the posting; fit: outreach_match.best_fit() for it. A follow-up takes the
     title and the role from the first email, so it repeats what was said even if the roster changed."""
     first = first_name(lead.get("name"))
@@ -288,7 +301,7 @@ def compose(lead, job, inbox, kind, settings, parent_subject=None, fit=None, par
     subject = f"{title} at {company}" if company else ""
     if not subject or _words(subject) > MAX_SUBJECT_WORDS:
         subject = f"Your {title} role"
-    quotes = requirement_quotes(job, fit)
+    quotes = requirement_quotes(job, fit) if quote_posting else []
     if quotes:
         match_text = (f"Here is how {_article(fit)} {fit['role']} on my team lines up with it:\n\n"
                       + "\n".join(f"- You asked for \"{quote}\". {answer}" for quote, answer in quotes))

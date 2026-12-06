@@ -451,7 +451,9 @@ before any credit is spent on it, when nobody fits (`no_roster_match`), when
 the posting asks for more than 3 years above the person's (`years_gap`; a
 company's own "14 years of experience" is ignored), or when it needs someone on
 site: residency, clearance, in-office, or hybrid outside a remote location
-(`location_blocker`).
+(`location_blocker`), or when the posting is not in English (`not_english`:
+under 5% of its words are "the", "and", "you" and the like, about a fifth of
+any English posting).
 
 **The email.** Subject `<job title> at <company>`, or `Your <job title> role`
 when that runs past 6 words. The first email:
@@ -478,8 +480,9 @@ The quotes are the posting's own words. Ingest keeps the posting lines that
 name a roster skill or a years requirement (`lines` in the job snapshot). The
 email quotes the clause around the skill and stops at the next comma, "with",
 "using" or "built", so it never quotes what the roster cannot back up
-("distributed systems", "GraphQL"), and never a bare skill name ("Go"). A years
-line is quoted only when the person has at least that many years. With nothing
+("distributed systems", "GraphQL"), and never a bare skill name ("Go", or
+"and React" from the end of a list). A years line is quoted up to the word
+"experience", and only when the person has at least that many years. With nothing
 to quote, the line reads "We have a senior <role> with <years> of experience,
 including <shared skills> from your posting." QA names one skill with its own
 years; "senior" is used from 5 years up. The person is never named in the email, and the roster needs no names;
@@ -502,6 +505,17 @@ How it works: https://drawnonward.org/services/tech-leads-for-hire/
 
 Reply "CV" and I will send it over.
 ```
+
+**The AI check.** Before an email is sent or drafted, a small Gemini model
+(`OUTREACH_REVIEW_MODEL`, default `gemini-3.5-flash`, then
+`gemini-3.5-flash-lite` once the first model's free daily allowance is spent;
+key in `GEMINI_API_KEY`) reads it and holds it back if a quote is no real
+requirement or reads cut off, an answer boasts about something trivial
+("HTTP"), a name or company looks wrong, or a sentence is broken. A first email
+whose quotes are blocked is rewritten with the plain offer line and read again.
+A held email is listed in the summary with the reason and read again at the
+next run. Without a key, or when Gemini cannot be reached, nothing is sent.
+`OUTREACH_AI_REVIEW=0` turns the check off.
 
 Every email ends with the signature (`SENDER_NAME` or the inbox display name,
 `SENDER_TITLE` with the agency, `SENDER_WEBSITE`) and nothing after it. The HTML part is

@@ -628,6 +628,13 @@ def summary_blocks(summary, record):
             add(("table", ["Name", "Company", "Kind", "Subject", "Offered"],
                  [[m.get("name"), m.get("company"), m.get("kind"), m.get("subject"), m.get("offered")]
                   for m in outreach["sent"]]))
+        held = outreach.get("review_held") or []
+        if held:
+            add(("p", f"Held back by the AI check: {len(held)}. They stay in the queue and are read again at the "
+                      "next run; stop any you never want sent."))
+            add(("table", ["Name", "Company", "Kind", "Subject", "Why"],
+                 [[h.get("name"), h.get("company"), h.get("kind"), h.get("subject"), "; ".join(h.get("problems") or [])]
+                  for h in held]))
         if outreach.get("drafted"):
             add(("p", "Drafts written, not sent:"))
             add(("table", ["Name", "Company", "Email", "Kind", "Subject", "Offered"],

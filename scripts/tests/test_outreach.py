@@ -11,11 +11,14 @@ from email import message_from_bytes, policy
 from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
+import requests
+
 import outreach
 import outreach_mail as mail
 import outreach_match as match
 import outreach_store as store
 from outreach import Settings
+from outreach_review import Reviewer
 from outreach_compose import (compose, display_company, full_html, full_text, job_lines, join_words, lint_copy,
                               lint_message, offer_line, pain_bucket, requirement_quotes)
 
@@ -123,6 +126,38 @@ class FakeProvider:
         return {"status": self.verdicts.get(email, "invalid")}
 
 
+class FakeReviewer:
+    """Holds back any email the rule rejects; records every body it read."""
+
+    def __init__(self, ok=lambda body: True, problems=("reads wrong",)):
+        self.ok, self.problems, self.read = ok, list(problems), []
+
+    def review(self, subject, body, kind, job_title):
+        self.read.append(body)
+        return (True, []) if self.ok(body) else (False, self.problems)
+
+
+class FakeResponse:
+    def __init__(self, text=None, error=None):
+        self.text, self.error = text, error
+
+    def raise_for_status(self):
+        if self.error:
+            raise self.error
+
+    def json(self):
+        return {"candidates": [{"content": {"parts": [{"text": self.text}]}}]}
+
+
+class FakeSession:
+    def __init__(self, *responses):
+        self.responses, self.posts = list(responses), []
+
+    def post(self, url, headers=None, json=None, timeout=None):
+        self.posts.append((url, headers, json))
+        return self.responses.pop(0)
+
+
 class OutreachCase(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
@@ -150,7 +185,7 @@ class OutreachCase(unittest.TestCase):
         return outreach.ingest_command(self.conn, companies, jobs, meta, self.today, self.settings, now=self.now,
                                        backup_dir=None)
 
-    def send(self, now=None, mode=None, smtp=None):
+    def send(self, now=None, mode=None, smtp=None, reviewer=None):
         now = now or self.now
         if mode:
             self.settings.mode = mode
@@ -158,7 +193,7 @@ class OutreachCase(unittest.TestCase):
             self.smtp = smtp
         return outreach.run_command(self.conn, self.settings, now.date().isoformat(), {"SMTP_PASS": "x"}, now=now,
                                     sleep=self.sleeps.append, connect_smtp=lambda inbox, env: self.smtp,
-                                    drafts_dir=os.path.join(self.tmp, "drafts"))
+                                    drafts_dir=os.path.join(self.tmp, "drafts"), reviewer=reviewer)
 
     def sent_to(self):
         return [str(m["To"]) for m in self.smtp.sent]
@@ -493,6 +528,78 @@ class SecondContactTests(OutreachCase):
         self.assertEqual(listed(2), ["Hal Reed"])
 
 
+class AIReviewTests(OutreachCase):
+    def setUp(self):
+        super().setUp()
+        self.settings.ai_review = True
+        self.add_inbox()
+        self.ingest([company("acme", [person("Jane Doe", email="jane@acme.com")])])
+
+    def body(self):
+        return self.smtp.sent[0].get_body(("plain",)).get_content()
+
+    def test_a_blocked_quote_falls_back_to_the_offer_line(self):
+        reviewer = FakeReviewer(ok=lambda body: "You asked for" not in body)
+        stats = self.send(reviewer=reviewer)
+        self.assertEqual(stats["sent_first"], 1)
+        self.assertEqual(len(reviewer.read), 2)
+        self.assertNotIn("You asked for", self.body())
+        self.assertIn("We have", self.body())
+        self.assertEqual(stats["review_held"], [])
+
+    def test_held_back_when_both_versions_are_blocked(self):
+        stats = self.send(reviewer=FakeReviewer(ok=lambda body: False, problems=["the greeting looks wrong"]))
+        self.assertEqual((stats["sent_first"], self.smtp.sent), (0, []))
+        self.assertEqual(stats["review_held"][0]["problems"], ["the greeting looks wrong"])
+        self.assertEqual(stats["skipped_reasons"].get("review_blocked"), 1)
+        self.assertEqual(self.send(now=weekday_now(1), reviewer=FakeReviewer())["sent_first"], 1)  # read again
+
+    def test_nothing_goes_out_unread(self):
+        stats = self.send()
+        self.assertEqual((stats["sent_first"], self.smtp.sent), (0, []))
+        self.assertEqual(stats["skipped_reasons"].get("review_unavailable"), 1)
+        self.assertIn("GEMINI_API_KEY", " ".join(stats["errors"]))
+
+    def test_a_blocked_followup_waits(self):
+        self.send(reviewer=FakeReviewer())
+        stats = self.send(now=weekday_now(8), reviewer=FakeReviewer(ok=lambda body: "Following up" not in body))
+        self.assertEqual(stats["sent_followup"], 0)
+        self.assertEqual(stats["review_held"][0]["kind"], "followup")
+        self.assertEqual(self.send(now=weekday_now(9), reviewer=FakeReviewer())["sent_followup"], 1)
+
+    def test_switched_off(self):
+        self.settings.ai_review = False
+        self.assertEqual(self.send()["sent_first"], 1)
+
+
+class ReviewerTests(unittest.TestCase):
+    def test_verdicts(self):
+        session = FakeSession(FakeResponse('{"send": false, "problems": ["quote is a fragment"]}'))
+        self.assertEqual(Reviewer("k", session=session).review("S", "B", "first", "Engineer"),
+                         (False, ["quote is a fragment"]))
+        url, headers, payload = session.posts[0]
+        self.assertIn("gemini-3.5-flash:generateContent", url)
+        self.assertEqual(headers, {"x-goog-api-key": "k"})  # never in the URL
+        ok = FakeSession(FakeResponse('{"send": true, "problems": []}'))
+        self.assertEqual(Reviewer("k", session=ok).review("S", "B", "first", "Engineer"), (True, []))
+
+    def test_no_verdict_holds_the_email(self):
+        garbled = FakeSession(FakeResponse("not json"), FakeResponse('{"ok": 1}'))
+        self.assertIsNone(Reviewer("k", session=garbled, retry_wait=0).review("S", "B", "first", "E")[0])
+        down = FakeSession(FakeResponse(error=requests.HTTPError("503")), FakeResponse(error=requests.HTTPError("503")))
+        ok, problems = Reviewer("k", "m1", session=down, retry_wait=0).review("S", "B", "first", "E")
+        self.assertIsNone(ok)
+        self.assertIn("could not be reached", problems[0])
+
+    def test_a_spent_model_hands_over_to_the_next(self):
+        spent = requests.HTTPError("429", response=type("R", (), {"status_code": 429})())
+        session = FakeSession(FakeResponse(error=spent), FakeResponse('{"send": true, "problems": []}'))
+        self.assertEqual(Reviewer("k", "m1, m2", session=session, retry_wait=0).review("S", "B", "first", "E"),
+                         (True, []))
+        self.assertEqual([url.split("/")[-1] for url, _, _ in session.posts],
+                         ["m1:generateContent", "m2:generateContent"])
+
+
 class RunModeTests(OutreachCase):
     def setUp(self):
         super().setUp()
@@ -609,6 +716,17 @@ class MatchTests(unittest.TestCase):
         self.assertTrue(self.fit("Staff Engineer", "React, hybrid or remote", "Remote - US")[0])
         self.assertEqual(self.fit("Staff Engineer", "React; TS/SCI clearance required")[1], "location_blocker")
 
+    def test_postings_not_in_english_are_skipped(self):
+        pt = ("Buscamos uma pessoa desenvolvedora sênior para atuar com Go ou Node.js em nossos produtos. "
+              "Experiência prévia ou disponibilidade para desenvolvimento frontend utilizando React ou TypeScript. "
+              "Você vai trabalhar em um time multidisciplinar, participar das decisões de arquitetura, revisar "
+              "código e apoiar pessoas mais novas no time, sempre com foco em qualidade e entrega contínua.")
+        self.assertEqual(self.fit("Senior Software Engineer", pt)[1], "not_english")
+        en = ("We are looking for a senior engineer to build our React app and the Node services behind it. "
+              "You will work with our product team, review code, and help the people around you grow. "
+              "This is a remote role and we will support you with the tools you need.")
+        self.assertTrue(self.fit("Senior Software Engineer", en)[0])
+
     def test_best_fit_takes_a_fitting_posting_and_names_the_blocker(self):
         jobs = [{"title": "Data Scientist", "excerpt": "Python"}, {"title": "Full Stack Engineer", "excerpt": "React"}]
         self.assertEqual(match.best_fit(jobs, ROSTER)[0]["job"]["title"], "Full Stack Engineer")
@@ -713,6 +831,20 @@ class ComposeTests(unittest.TestCase):
         self.assertEqual(requirement_quotes({"lines": lines}, junior), [("TypeScript/Node.js", "They build with Node.js.")])
         go_fit = {**self.node_fit, "skills": ["Go"]}
         self.assertEqual(requirement_quotes({"lines": ["Stack: gRPC, Go, Rust"]}, go_fit), [])  # "Go" only echoes
+        react_fit = {**self.node_fit, "skills": ["React"]}
+        # "and React" without its "and" only echoes
+        self.assertEqual(requirement_quotes({"lines": ["Our stack: .NET, Node.js (TypeScript), and React."]},
+                                            react_fit), [])
+        self.assertEqual(requirement_quotes({"lines": ["7+ years of professional experience building complex, "
+                                                       "web-based SaaS products."]}, self.node_fit),
+                         [("7+ years of professional experience", "They have 8 years.")])
+        self.assertEqual(requirement_quotes({"lines": ["3 years working on B2B SaaS platforms"]}, self.node_fit), [])
+        self.assertEqual(requirement_quotes({"lines": ["Experience in Python, Go and React"]},
+                                            {**self.node_fit, "skills": ["Go", "React"]}),
+                         [("Go and React", "They build with Go and React.")])
+        # a lead without stored lines quotes from the excerpt, where escaped HTML leaves literal tags
+        self.assertEqual(requirement_quotes({"excerpt": "Nice to have:<strong>React apps at scale</strong></li> <li>Ping"},
+                                            react_fit), [("React apps", "They build with React.")])
         self.assertEqual(job_lines("&lt;li&gt;React apps&lt;/li&gt;", ROSTER), ["React apps"])
         qa_fit = {"skills": ["test automation"], "years": 5, "years_text": "5 years", "line": "qa", "family": "qa",
                   "role": "QA engineer"}

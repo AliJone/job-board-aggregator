@@ -4,7 +4,8 @@ Which of our people fits a posting, and whether the posting is worth the one ema
 
 The roster is data/talent.json, kept out of git because the repo is public. An email names only skills
 that are in both the posting and the roster, so nothing in it is made up. A posting nobody on the team
-fits, one that asks for far more years than we have, or one that needs someone on site gets no email.
+fits, one that asks for far more years than we have, one that needs someone on site, or one not written in
+English gets no email.
 """
 
 import json
@@ -15,6 +16,10 @@ TALENT_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 SENIOR_YEARS = 5
 # skip a posting that asks for more than this many years above the person we would offer
 MAX_YEARS_GAP = 3
+# these make up about a fifth of an English posting, even one with leftover markup, and under 1% of Spanish,
+# Portuguese or Thai ones
+ENGLISH_WORDS = frozenset("the and to of with you your we our is are will for this that be have on in".split())
+MIN_ENGLISH_SHARE = 0.05
 
 # roster spelling -> how postings write it. Case matters for React, Node and Go: "react quickly",
 # "each node" and "go to market" are not skills. React never matches inside React Native.
@@ -190,8 +195,17 @@ def _pick(job, family, text, roster):
     return p, p.get("years") or 0, skills, "skills" if skills else "plain"
 
 
+def not_english(text):
+    words = re.findall(r"[^\W\d_]+", text.lower())
+    # a few words are too little to judge, so they pass
+    return len(words) >= 40 and sum(w in ENGLISH_WORDS for w in words) / len(words) < MIN_ENGLISH_SHARE
+
+
 def job_fit(job, roster):
     """(fit, None) or (None, reason) for one jobs_snapshot entry."""
+    # the email quotes the posting back and is written in English
+    if not_english(job.get("excerpt") or ""):
+        return None, "not_english"
     family = role_family(job.get("title"))
     text = f"{job.get('title') or ''}\n{job.get('excerpt') or ''}"
     picked = _pick(job, family, text, roster) if family else None

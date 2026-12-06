@@ -132,6 +132,13 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("Second contacts at the next run: 1", text)
         self.assertIn("hal@acme.com", text)
 
+    def test_emails_held_by_the_ai_check_are_listed(self):
+        held = [{"name": "Jane Doe", "company": "Acme", "kind": "first", "subject": "Engineer at Acme",
+                 "problems": ["the quote is a fragment"]}]
+        text = render_text(summary_blocks(summary(outreach={"mode": "send", "review_held": held}), RECORD))
+        self.assertIn("Held back by the AI check: 1", text)
+        self.assertIn("the quote is a fragment", text)
+
     def test_empty_inputs_do_not_raise(self):
         result = build_summary([], [], {}, [], min_score=4, ready_threshold=90)
         self.assertEqual(result["shortlist"]["count"], 0)

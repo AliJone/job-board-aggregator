@@ -51,6 +51,7 @@ from enrich_leads import (
 from lead_providers import QuotaTracker
 from outreach_compose import BUCKET_ORDER, compose, full_html, full_text, job_lines, lint_copy, lint_message
 from outreach_match import TALENT_FILE, best_fit, describe, job_fit, load_roster
+from outreach_review import DEFAULT_MODEL, Reviewer
 
 DRAFTS_DIR = os.path.join(OUTPUT_DIR, "drafts")
 BACKUP_DIR = os.path.join(OUTPUT_DIR, "backups")
@@ -92,6 +93,9 @@ class Settings:
     sender_title: str = ""
     sender_website: str = ""
     agency_name: str = "drawnonward"
+    # load_settings turns the AI read on unless OUTREACH_AI_REVIEW=0
+    ai_review: bool = False
+    review_model: str = DEFAULT_MODEL
     own_domains: set = field(default_factory=set)
     roster: list = field(default_factory=list)
 
@@ -134,6 +138,8 @@ def load_settings(env):
         sender_title=(env.get("SENDER_TITLE") or "").strip(),
         sender_website=(env.get("SENDER_WEBSITE") or "").strip(),
         agency_name=(env.get("AGENCY_NAME") or "drawnonward").strip(),
+        ai_review=(env.get("OUTREACH_AI_REVIEW") or "1").strip() not in ("0", "false", "no"),
+        review_model=(env.get("OUTREACH_REVIEW_MODEL") or DEFAULT_MODEL).strip(),
         own_domains={d for d in own if d},
         roster=load_roster(),
     )
@@ -554,9 +560,10 @@ class SendFailed(Exception):
 class Delivery:
     """Drafts or sends one inbox's messages. A real send is claimed in the database before SMTP sees it."""
 
-    def __init__(self, conn, inbox, settings, today, env, connect_smtp, drafts_dir, sleep, stats):
+    def __init__(self, conn, inbox, settings, today, env, connect_smtp, drafts_dir, sleep, stats, reviewer=None):
         self.conn, self.inbox, self.settings, self.today, self.env = conn, inbox, settings, today, env
         self.connect_smtp, self.drafts_dir, self.sleep, self.stats = connect_smtp, drafts_dir, sleep, stats
+        self.reviewer = reviewer
         self.server = None
         self.review = settings.mode == "review"
 
@@ -565,6 +572,13 @@ class Delivery:
         if not fit:
             return self._skip(reason)
         content = compose(lead, fit["job"], self.inbox, "first", self.settings, fit=fit)
+        verdict, problems = self._review("first", content, fit["job"])
+        if verdict == "review_blocked" and "You asked for" in content["body"]:
+            # the posting's own words are what usually reads wrong; the plain offer line is approved copy
+            content = compose(lead, fit["job"], self.inbox, "first", self.settings, fit=fit, quote_posting=False)
+            verdict, problems = self._review("first", content, fit["job"])
+        if verdict != "ok":
+            return self._held(lead, "first", content, verdict, problems)
         return self._deliver(lead, "first", content, parent=None, offered=describe(fit))
 
     def followup(self, parent):
@@ -573,7 +587,27 @@ class Delivery:
         job = fit["job"] if fit else (lead.get("jobs_snapshot") or [{}])[0]
         content = compose(lead, job, self.inbox, "followup", self.settings, parent_subject=parent["subject"],
                           fit=fit, parent_body=parent.get("body_text"))
+        verdict, problems = self._review("followup", content, job)
+        if verdict != "ok":
+            return self._held(lead, "followup", content, verdict, problems)
         return self._deliver(lead, "followup", content, parent=parent, offered=describe(fit) if fit else None)
+
+    def _review(self, kind, content, job):
+        """(verdict, problems), verdict 'ok', 'review_blocked' or 'review_unavailable'."""
+        if not self.settings.ai_review:
+            return "ok", []
+        if self.reviewer is None:
+            return "review_unavailable", ["GEMINI_API_KEY is not set"]
+        ok, problems = self.reviewer.review(content["subject"], content["body"], kind, job.get("title") or "")
+        if ok is None:
+            return "review_unavailable", problems
+        return ("ok" if ok else "review_blocked"), problems
+
+    def _held(self, lead, kind, content, verdict, problems):
+        # held back, not stopped: the lead stays in the queue and is read again at the next run
+        self.stats["review_held"].append({"name": lead["name"], "company": lead.get("company"), "kind": kind,
+                                          "subject": content["subject"], "verdict": verdict, "problems": problems})
+        return self._skip(verdict)
 
     def _skip(self, reason):
         self.stats["skipped_reasons"][reason] += 1
@@ -666,7 +700,7 @@ def stopped_rows(conn, since):
 
 
 def run_command(conn, settings, today, env, now=None, sleep=time.sleep, connect_smtp=mail.smtp_connect,
-                drafts_dir=DRAFTS_DIR):
+                drafts_dir=DRAFTS_DIR, reviewer=None):
     started = time.time()
     now = now or datetime.now(timezone.utc)
     run_id = store.start_run(conn, "run", today)
@@ -674,7 +708,8 @@ def run_command(conn, settings, today, env, now=None, sleep=time.sleep, connect_
     inboxes = store.list_inboxes(conn)
     settings.own_domains |= {store.email_domain(i["address"]) for i in inboxes}
     stats = {"mode": settings.mode, "sent_first": 0, "sent_followup": 0, "drafts_written": 0, "drafts": [],
-             "drafted": [], "sent": [], "inboxes": [], "paused_inboxes": [], "skipped_reasons": Counter(),
+             "drafted": [], "sent": [], "review_held": [], "inboxes": [], "paused_inboxes": [],
+             "skipped_reasons": Counter(),
              "sent_by_kind": Counter(), "errors": [], "weekend": False, "send_failed": False, "_sent_any": False}
     leads, history, suppressed, latest, eligible, skipped = queue_rows(conn, settings, now)
     stats["eligible_pool"] = len(eligible)
@@ -711,7 +746,7 @@ def run_command(conn, settings, today, env, now=None, sleep=time.sleep, connect_
         if settings.mode == "send" and weekend:
             stats["weekend"] = True
             continue
-        delivery = Delivery(conn, inbox, settings, today, env, connect_smtp, drafts_dir, sleep, stats)
+        delivery = Delivery(conn, inbox, settings, today, env, connect_smtp, drafts_dir, sleep, stats, reviewer)
         try:
             for parent in store.followups_due(conn, inbox["id"], today):
                 if remaining <= 0:
@@ -748,6 +783,9 @@ def run_command(conn, settings, today, env, now=None, sleep=time.sleep, connect_
     if stats["unknown_state"]:
         stats["errors"].append(f"{stats['unknown_state']} message(s) stuck in 'sending' after a crash; they count as "
                                "sent and are never retried")
+    if settings.ai_review and reviewer is None and settings.mode != "off":
+        stats["errors"].append("GEMINI_API_KEY is not set, so the AI check held back every email "
+                               "(OUTREACH_AI_REVIEW=0 sends without it)")
     if not settings.roster and settings.mode != "off":
         stats["errors"].append(f"{TALENT_FILE} is missing or empty, so no first email can be written")
     if not inboxes and settings.mode != "off":
@@ -1007,7 +1045,9 @@ def main(argv=None):
                     stats = topup_command(conn, settings, today, providers)
                     print(f"topup: {json.dumps(stats, default=str)}")
                 else:
-                    stats = run_command(conn, settings, today, os.environ)
+                    key = os.environ.get("GEMINI_API_KEY")
+                    reviewer = Reviewer(key, settings.review_model) if key and settings.ai_review else None
+                    stats = run_command(conn, settings, today, os.environ, reviewer=reviewer)
                     print(f"run ({settings.mode}): {stats['sent_first']} first emails, {stats['sent_followup']} "
                           f"follow-ups, {stats['drafts_written']} drafts")
                     for error in stats["errors"]:
